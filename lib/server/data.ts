@@ -1,58 +1,88 @@
-// lib/server/data.ts
 import { db } from "@/firebase/config";
-import { doc, getDoc } from "firebase/firestore";
+import { doc, getDoc, collection, getDocs } from "firebase/firestore";
 
-// Abonnementniveauer
+// Abonnementniveauer (Nu med Enterprise + Federation/Forbund)
 export type SubscriptionLevel =
   'Starter' | 'Advance' | 'Expert' | 
   'Essential' | 'Growth' | 'Complete' | 
-  'Performance' | 'Elite' | 'Enterprise'; 
+  'Performance' | 'Elite' | 'Enterprise' | 
+  'Federation'; // NY: Til nationale forbund eller store franchises
 
-// Roller - Opdateret med specialist-roller og CustomRole
+// Roller
 export enum UserRole {
-  // Tekniske roller
   Unauthenticated = 'unauthenticated',
   Developer = 'developer',
   Tester = 'tester',
-  CustomRole = 'custom_role', // NY: Til specielle tilfælde
+  CustomRole = 'custom_role',
 
-  // Ledelse & Administration
   ClubOwner = 'club_owner',
   ClubAdmin = 'club_admin',
   Management = 'management', 
   AcademyDirector = 'academy_director', 
 
-  // Trænere (Coaching Staff - General)
   HeadOfCoach = 'head_of_coach',
   YouthDevelopmentCoach = 'youth_development_coach',
-  Coach = 'coach', // Head Coach
+  Coach = 'coach', 
   AssistantCoach = 'assistant_coach',
   
-  // Trænere (Specialister - NYE)
   KeeperCoach = 'keeper_coach',
   TransitionsCoach = 'transitions_coach',
-  IndividualCoach = 'individual_coach', // NY
-  DefenseCoach = 'defense_coach',       // NY
-  AttackCoach = 'attack_coach',         // NY
-  DeadBallCoach = 'dead_ball_coach',    // NY
+  IndividualCoach = 'individual_coach',
+  DefenseCoach = 'defense_coach',       
+  AttackCoach = 'attack_coach',         
+  DeadBallCoach = 'dead_ball_coach',    
   
-  // Performance & Medical
   FitnessCoach = 'fitness_coach', 
   Physio = 'physio', 
-
-  // Analyse
   Analyst = 'analyst', 
 
-  // Hold & Spillere
   TeamLead = 'team_lead', 
   Player = 'player',
   Parent = 'parent', 
-  
-  // Scouting & Eksterne
   Scout = 'scout', 
   ExternalPlayer = 'external_player'
 }
 
+// ==========================================
+// DEN NYE "ENTERPRISE GRADE" KLUB MODEL
+// ==========================================
+export interface DTLClub {
+  id: string;
+  name: string;
+  country: string; // Vigtigt ift. Data Residency/Region
+  foundedYear?: number;
+  subscriptionLevel: SubscriptionLevel;
+  isActive: boolean;
+  createdAt: number;
+  
+  // The Ecosystem Gateway (3. parts integrationer)
+  integrations?: {
+    veoEnabled?: boolean;
+    wyscoutEnabled?: boolean;
+    catapultEnabled?: boolean;
+    // API nøgler skal krypteres i databasen, men felterne defineres her
+    wyscoutApiKeyId?: string; 
+  };
+
+  // The AI Command Center (Styring af AI for den specifikke klub)
+  aiSettings?: {
+    physioRiskTolerance?: 'Low' | 'Medium' | 'High'; // Hvor hurtigt AI'en giver "Rødt lys"
+    autoTaggingEnabled?: boolean;
+    predictiveSessionEnabled?: boolean;
+  };
+
+  // Federation & White-Label (Multi-tenant arkitektur)
+  tenantConfig?: {
+    parentFederationId?: string; // Hvis klubben hører under fx DBU eller MLS
+    primaryColorHex?: string;    // Til branding i appen
+    secondaryColorHex?: string;
+    customLogoUrl?: string;
+  };
+}
+
+// ==========================================
+// OPGRADERET BRUGER MODEL ("ZERO-TRUST")
+// ==========================================
 export interface DTLUser {
   id: string;
   role: UserRole;
@@ -61,20 +91,48 @@ export interface DTLUser {
   email?: string;
   clubId?: string;
   clubName?: string;
-  clubFunction?: string;
   teamId?: string;
+  teamName?: string; 
+  isActive?: boolean;
+  isDTLStaff?: boolean; 
+  
+  // Zero-Trust Security & GDPR
+  impersonatedByUserId?: string; // NYT: Hvis dette felt er udfyldt, kigger en Super Admin med! UI skal sløres.
+  privacyShieldEnabled?: boolean; // Er brugeren selv beskyttet? (Foto forbud etc.)
+
+  customPermissions?: {
+    canViewMedical?: boolean;
+    canViewFinances?: boolean;
+    canEditCurriculum?: boolean;
+    canViewVideo?: boolean;
+    canManageUsers?: boolean;
+    canManageClubs?: boolean;
+  };
+}
+
+export interface DTLTeam {
+  id: string;
+  clubId: string;
+  name: string; 
+  ageGroup: string; 
+  gender: 'Male' | 'Female' | 'Mixed';
+  level: string; 
+  isActive: boolean;
+  createdAt: number;
 }
 
 export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
   if (!userId) {
     return { 
         id: 'dev-bypass', 
-        role: UserRole.Developer,  // <--- ÆNDRET FRA Unauthenticated
+        role: UserRole.Developer, 
         subscriptionLevel: 'Enterprise', 
         name: 'Developer Bypass',
-        // TILFØJET: Mock IDs så Club/Team library virker i dev-mode
         clubId: 'dev-club-123',
-        teamId: 'dev-team-123'
+        clubName: 'System Dev Club',
+        teamId: 'dev-team-123',
+        teamName: 'Dev Dream Team',
+        isDTLStaff: true 
     };
   }
 
@@ -89,30 +147,57 @@ export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
         role: (data.role as UserRole) || UserRole.Coach,
         subscriptionLevel: (data.subscriptionLevel as SubscriptionLevel) || 'Starter',
         name: data.fullName || data.name || 'Ukendt Bruger',
+        email: data.email,
         clubId: data.clubId,
         clubName: data.clubName,
-        clubFunction: data.clubFunction,
-        teamId: data.teamId
+        teamId: data.teamId,
+        teamName: data.teamName,
+        isActive: data.isActive !== false,
+        isDTLStaff: data.isDTLStaff === true, 
+        customPermissions: data.customPermissions,
+        impersonatedByUserId: data.impersonatedByUserId, // Tjek om vi er i Support-mode
+        privacyShieldEnabled: data.privacyShieldEnabled
       };
     }
   } catch (error) {
     console.error("Fejl ved hentning af bruger fra Firestore:", error);
   }
 
-  // Fallback til Developer i dev-mode
   return {
     id: userId,
     role: UserRole.Developer, 
     subscriptionLevel: 'Enterprise', 
     name: 'Dev Bruger (Mangler i Firestore)',
     clubName: 'System Dev',
-    // TILFØJET: Mock IDs så Club/Team library virker hvis bruger ikke findes
     clubId: 'dev-club-123',
-    teamId: 'dev-team-123'
+    teamId: 'dev-team-123',
+    isDTLStaff: true 
   };
 }
 
-// Mock data funktion
+// Funktion til at hente alle klubber (Til Admin Panelet)
+export async function fetchClubs(): Promise<DTLClub[]> {
+  return [
+    {
+      id: 'club-1',
+      name: 'FC Down The Line',
+      country: 'DK',
+      subscriptionLevel: 'Enterprise',
+      isActive: true,
+      createdAt: Date.now()
+    },
+    {
+      id: 'club-2',
+      name: 'Bredde IF',
+      country: 'DK',
+      subscriptionLevel: 'Essential',
+      isActive: true,
+      createdAt: Date.now()
+    }
+  ];
+}
+
+// Mock data funktion til Planner
 export async function fetchSessionPlannerData(userId: string, accessLevel: SubscriptionLevel, userRole: UserRole) {
     const teamRoster = [
         { name: 'Emil M.', available: true, status: 'Ready' },

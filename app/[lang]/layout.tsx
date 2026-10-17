@@ -1,6 +1,5 @@
-"use client"; // Skal bruge "use client" for at bruge usePathname
+"use client";
 
-// *** TRIN 5.1 (RETTELSE): Importer Permanent_Marker ***
 import { Inter, Permanent_Marker } from 'next/font/google'; 
 import '../globals.css';
 import Header from '../../components/Header';
@@ -8,19 +7,18 @@ import { LanguageProvider, Language } from '../../components/LanguageContext';
 import Footer from '../../components/Footer';
 import validateLang from '@/lib/lang';
 import React from 'react';
-import { usePathname } from 'next/navigation'; // Importér usePathname
+import { usePathname } from 'next/navigation';
 
 const inter = Inter({ 
   subsets: ['latin'],
   variable: '--font-inter',
 });
 
-// *** TRIN 5.1 (RETTELSE): Initialiser Permanent_Marker ***
 const permanentMarker = Permanent_Marker({
   subsets: ['latin'],
-  weight: '400', // Den har kun 400-vægt
-  variable: '--font-permanent-marker', // Definerer CSS-variablen
-  display: 'swap', // Sørger for, at tekst er synlig, mens den indlæses
+  weight: '400',
+  variable: '--font-permanent-marker',
+  display: 'swap',
 });
 
 export default function RootLayout({
@@ -33,13 +31,20 @@ export default function RootLayout({
   const params = React.use(paramsPromise);
   const { lang: rawLang } = params as { lang: string };
   const lang = validateLang(rawLang);
-  const pathname = usePathname(); // Hent den aktuelle sti
+  const pathname = usePathname();
   
-  // NYT TJEK: Skjul Header/Footer, hvis stien indeholder /dashboard ELLER /trainer
-  const isSecureRoute = pathname.includes('/dashboard') || pathname.includes('/trainer');
+  // Skjul Header/Footer, hvis stien indeholder NOGLE af vores sikre ruter
+  const isSecureRoute = 
+    pathname.includes('/dashboard') || 
+    pathname.includes('/trainer') || 
+    pathname.includes('/super-admin') || // Denne fjerner overlappet på den nye side
+    pathname.includes('/calendar') || 
+    pathname.includes('/analysis') || 
+    pathname.includes('/comms') || 
+    pathname.includes('/profiles') || 
+    pathname.includes('/scouting');
 
   return (
-    // *** TRIN 5.1 (RETTELSE): Tilføj font-variablen til <html> ***
     <html lang={lang} className={`${inter.variable} ${permanentMarker.variable}`}> 
       <body className={inter.className}>
         <LanguageProvider initialLang={lang}>
@@ -47,11 +52,7 @@ export default function RootLayout({
           {/* VIS KUN HEADER HVIS DET IKKE ER EN SIKKER RUTE */}
           {!isSecureRoute && <Header />}
           
-          {/* RETTET: 
-            - 'min-h-screen' og 'pt-[76px]' anvendes KUN, hvis det IKKE er en sikker rute.
-            - Sikre ruter (som dashboard) styrer selv deres højde (via SecureLayoutClient.tsx).
-            - Dette fjerner den dobbelte scrollbar.
-          */}
+          {/* Main Container */}
           <main className={`${!isSecureRoute ? 'min-h-screen pt-[76px]' : ''} overflow-x-hidden`}>
             {children}
           </main>
