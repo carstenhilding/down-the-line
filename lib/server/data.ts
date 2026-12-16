@@ -69,6 +69,15 @@ export interface DTLStaffPermissions {
   canManageDTLStaff: boolean;      // Oprette og styre andre DTL-ansatte (Kun Ejer/CEO/Admin)
 }
 
+export interface DTLClubContact {
+  id: string;
+  name: string;
+  role: string;
+  email: string;
+  phone?: string;
+  isPrimary?: boolean;
+}
+
 export interface DTLClub {
   id: string;
   name: string;
@@ -78,6 +87,7 @@ export interface DTLClub {
   subscriptionLevel: SubscriptionLevel;
   isActive: boolean;
   createdAt: number;
+  contacts?: DTLClubContact[];
   
   integrations?: {
     veoEnabled?: boolean;
@@ -143,10 +153,11 @@ export interface DTLUser {
 export interface DTLTeam {
   id: string;
   clubId: string;
-  name: string; 
-  ageGroup: string; 
+  name: string;
+  ageGroup: string;
   gender: 'Male' | 'Female' | 'Mixed';
-  level: string; 
+  level: string;
+  sortOrder?: number;
   isActive: boolean;
   createdAt: number;
 }

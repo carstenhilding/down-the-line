@@ -2,7 +2,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { X, Info, Camera, User as UserIcon } from 'lucide-react';
+import { X, Info, Camera, User as UserIcon, Trash2 } from 'lucide-react';
 import { UserRole, SubscriptionLevel, DTLUser } from '@/lib/server/data';
 import { db } from '@/firebase/config';
 import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
@@ -513,24 +513,45 @@ export default function IndividualsTab({
                         {tx(lang, 'Kort', 'Card')}
                       </button>
                       {u.isActive !== false ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDeleteConfirm({ type: 'user', id: u.id, name: u.name })
-                          }
-                          className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Deaktiver', 'Deactivate')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onRestoreUser(u.id)}
-                          className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Gendan', 'Restore')}
-                        </button>
-                      )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onDeleteConfirm({
+                                          type: 'user',
+                                          id: u.id,
+                                          name: u.name || u.email || u.id,
+                                          mode: 'soft',
+                                        })
+                                      }
+                                      className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
+                                    >
+                                      {tx(lang, 'Deaktiver', 'Deactivate')}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => onRestoreUser(u.id)}
+                                      className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
+                                    >
+                                      {tx(lang, 'Gendan', 'Restore')}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onDeleteConfirm({
+                                        type: 'user',
+                                        id: u.id,
+                                        name: u.name || u.email || u.id,
+                                        mode: 'permanent',
+                                      })
+                                    }
+                                    title={tx(lang, 'Slet permanent', 'Delete permanently')}
+                                    aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
+                                    className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
                     </div>
                   </td>
                 </tr>

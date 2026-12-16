@@ -34,6 +34,7 @@ export type DeleteConfirmState = {
   type: 'club' | 'team' | 'user';
   id: string;
   name: string;
+  mode?: 'soft' | 'permanent';
 } | null;
 
 export interface GlobalSearchResult {

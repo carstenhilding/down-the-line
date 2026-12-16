@@ -10,6 +10,7 @@ import {
   Sliders,
   Camera,
   User as UserIcon,
+  Trash2,
 } from 'lucide-react';
 import {
   UserRole,
@@ -717,8 +718,33 @@ export default function StaffTab({
                           <Sliders className="w-3 h-3" />
                           {tx(lang, 'Adgang', 'Access')}
                         </button>
-                        {!isOwnerRow &&
-                          (staff.isActive !== false ? (
+                        {!isOwnerRow && (
+                          <>
+                            {staff.isActive !== false ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDeleteConfirm({
+                                    type: 'user',
+                                    id: staff.id,
+                                    name: staff.name || staff.email || staff.id,
+                                    mode: 'soft',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
+                              >
+                                {tx(lang, 'Deaktiver', 'Deactivate')}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onRestoreUser(staff.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                {tx(lang, 'Gendan', 'Restore')}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -726,22 +752,17 @@ export default function StaffTab({
                                   type: 'user',
                                   id: staff.id,
                                   name: staff.name || staff.email || staff.id,
+                                  mode: 'permanent',
                                 })
                               }
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
+                              title={tx(lang, 'Slet permanent', 'Delete permanently')}
+                              aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
+                              className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
                             >
-                              {tx(lang, 'Deaktiver', 'Deactivate')}
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => onRestoreUser(staff.id)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              {tx(lang, 'Gendan', 'Restore')}
-                            </button>
-                          ))}
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>

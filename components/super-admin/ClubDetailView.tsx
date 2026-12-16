@@ -1,11 +1,38 @@
 // components/super-admin/ClubDetailView.tsx
 'use client';
 
-import React, { useState } from 'react';
-import { ArrowLeft, Plus, Camera, User as UserIcon } from 'lucide-react';
-import { UserRole, DTLClub, DTLTeam, DTLUser } from '@/lib/server/data';
+import React, { useState, useEffect } from 'react';
+import {
+  ArrowLeft,
+  Plus,
+  Camera,
+  User as UserIcon,
+  Zap,
+  X,
+  ChevronUp,
+  ChevronDown,
+  Mail,
+  Phone,
+  Star,
+  Trash2,
+  UserCheck,
+} from 'lucide-react';
+import {
+  UserRole,
+  DTLClub,
+  DTLClubContact,
+  DTLTeam,
+  DTLUser,
+} from '@/lib/server/data';
 import { db } from '@/firebase/config';
-import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import {
+  collection,
+  addDoc,
+  doc,
+  updateDoc,
+  writeBatch,
+  serverTimestamp,
+} from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
@@ -36,6 +63,57 @@ interface ClubDetailViewProps {
   onRefreshData: () => Promise<void>;
 }
 
+const QUICK_TEAM_PRESETS = [
+  {
+    id: 'academy',
+    labelDa: 'Akademi (U13–Senior)',
+    labelEn: 'Academy (U13–Senior)',
+    groups: ['Senior', 'U19', 'U17', 'U15', 'U14', 'U13'],
+  },
+  {
+    id: 'youth',
+    labelDa: 'Ungdom (U13–U19)',
+    labelEn: 'Youth (U13–U19)',
+    groups: ['U19', 'U17', 'U16', 'U15', 'U14', 'U13'],
+  },
+  {
+    id: 'kids',
+    labelDa: 'Børneklub (U5–U12)',
+    labelEn: 'Kids (U5–U12)',
+    groups: ['U12', 'U11', 'U10', 'U9', 'U8', 'U7', 'U6', 'U5'],
+  },
+];
+
+const EMPTY_CONTACT_FORM = {
+  name: '',
+  role: '',
+  email: '',
+  phone: '',
+  isPrimary: false,
+  alsoCreateAdmin: false,
+};
+
+const sortTeams = (list: DTLTeam[]): DTLTeam[] => {
+  return [...list].sort((a, b) => {
+    const hasOrderA = typeof a.sortOrder === 'number';
+    const hasOrderB = typeof b.sortOrder === 'number';
+
+    if (hasOrderA && hasOrderB) {
+      return (a.sortOrder as number) - (b.sortOrder as number);
+    }
+    if (hasOrderA) return -1;
+    if (hasOrderB) return 1;
+
+    const idxA = ageGroupsList.indexOf(a.ageGroup);
+    const idxB = ageGroupsList.indexOf(b.ageGroup);
+    const normA = idxA === -1 ? 999 : idxA;
+    const normB = idxB === -1 ? 999 : idxB;
+    if (normA !== normB) return normA - normB;
+
+    return (a.name || '').localeCompare(b.name || '');
+  });
+};
+
 export default function ClubDetailView({
   club,
   teams,
@@ -50,12 +128,327 @@ export default function ClubDetailView({
 }: ClubDetailViewProps) {
   const isEn = lang === 'en';
 
+  // Kontaktpersoner på klubben
+  const [contacts, setContacts] = useState<DTLClubContact[]>(() => club.contacts || []);
+  const [isAddContactOpen, setIsAddContactOpen] = useState(false);
+  const [newContact, setNewContact] = useState(EMPTY_CONTACT_FORM);
+
+  useEffect(() => {
+    setContacts(club.contacts || []);
+  }, [club.contacts]);
+
+  // Sorteret liste over hold
+  const [orderedTeams, setOrderedTeams] = useState<DTLTeam[]>(() => sortTeams(teams));
+  const [isReordering, setIsReordering] = useState(false);
+
+  useEffect(() => {
+    setOrderedTeams(sortTeams(teams));
+  }, [teams]);
+
+  // Enkelt hold-formular
   const [newTeam, setNewTeam] = useState(EMPTY_TEAM_FORM);
+
+  // Hurtig hold-opretter states
+  const [isQuickTeamOpen, setIsQuickTeamOpen] = useState(false);
+  const [quickAgeGroups, setQuickAgeGroups] = useState<string[]>([]);
+  const [quickGender, setQuickGender] = useState<'Male' | 'Female' | 'Mixed'>('Male');
+  const [quickLevel, setQuickLevel] = useState('Bredde');
+  const [quickSuffix, setQuickSuffix] = useState('');
+
+  // Klub-bruger states
   const [newUser, setNewUser] = useState(EMPTY_USER_FORM);
   const [userPhotoFile, setUserPhotoFile] = useState<File | null>(null);
   const [userPhotoPreview, setUserPhotoPreview] = useState<string | null>(null);
   const [showAddressFields, setShowAddressFields] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // --- KONTAKTPERSONER HANDLERS ---
+  const handleAddContact = async () => {
+    if (!newContact.name.trim() || !newContact.email.trim()) {
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Navn og email er påkrævet for en kontaktperson.',
+          'Name and email are required for a contact person.'
+        ),
+      });
+      return;
+    }
+
+    setIsSubmitting(true);
+    onFeedback(null);
+
+    try {
+      const makePrimary = contacts.length === 0 || newContact.isPrimary;
+      const entry: DTLClubContact = {
+        id: `contact_${Date.now()}`,
+        name: newContact.name.trim(),
+        role:
+          newContact.role.trim() ||
+          tx(lang, 'Kontaktperson', 'Contact Person'),
+        email: newContact.email.trim(),
+        phone: newContact.phone.trim(),
+        isPrimary: makePrimary,
+      };
+
+      const updatedContacts = [
+        ...contacts.map((c) => (makePrimary ? { ...c, isPrimary: false } : c)),
+        entry,
+      ];
+
+      await updateDoc(doc(db, 'clubs', club.id), { contacts: updatedContacts });
+      setContacts(updatedContacts);
+
+      if (newContact.alsoCreateAdmin) {
+        await addDoc(collection(db, 'users'), {
+          name: entry.name,
+          fullName: entry.name,
+          email: entry.email,
+          phone: entry.phone || '',
+          title: entry.role,
+          role: UserRole.ClubAdmin,
+          secondaryRoles: [],
+          subscriptionLevel: club.subscriptionLevel,
+          clubId: club.id,
+          clubName: club.name,
+          country: club.country,
+          isActive: true,
+          isDTLStaff: false,
+          photoUrl: '',
+          customPermissions: {},
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      onFeedback({
+        type: 'success',
+        text: newContact.alsoCreateAdmin
+          ? tx(
+              lang,
+              `Kontaktperson "${entry.name}" blev tilføjet og oprettet som Klub-Administrator.`,
+              `Contact "${entry.name}" was added and created as Club Administrator.`
+            )
+          : tx(
+              lang,
+              `Kontaktperson "${entry.name}" blev tilføjet til ${club.name}.`,
+              `Contact "${entry.name}" was added to ${club.name}.`
+            ),
+      });
+
+      setNewContact(EMPTY_CONTACT_FORM);
+      setIsAddContactOpen(false);
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error adding club contact:', error);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke gemme kontaktpersonen.',
+          'Could not save contact person.'
+        ),
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSetPrimaryContact = async (contactId: string) => {
+    const updatedContacts = contacts.map((c) => ({
+      ...c,
+      isPrimary: c.id === contactId,
+    }));
+    setContacts(updatedContacts);
+
+    try {
+      await updateDoc(doc(db, 'clubs', club.id), { contacts: updatedContacts });
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error updating primary contact:', error);
+      setContacts(club.contacts || []);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke ændre primær kontaktperson.',
+          'Could not update primary contact.'
+        ),
+      });
+    }
+  };
+
+  const handleRemoveContact = async (contactId: string) => {
+    const remaining = contacts.filter((c) => c.id !== contactId);
+    if (remaining.length > 0 && !remaining.some((c) => c.isPrimary)) {
+      remaining[0] = { ...remaining[0], isPrimary: true };
+    }
+    setContacts(remaining);
+
+    try {
+      await updateDoc(doc(db, 'clubs', club.id), { contacts: remaining });
+      onFeedback({
+        type: 'success',
+        text: tx(lang, 'Kontaktpersonen blev fjernet.', 'Contact person was removed.'),
+      });
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error removing club contact:', error);
+      setContacts(club.contacts || []);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke fjerne kontaktpersonen.',
+          'Could not remove contact person.'
+        ),
+      });
+    }
+  };
+
+  // --- HOLD HANDLERS ---
+  const toggleQuickAgeGroup = (group: string) => {
+    setQuickAgeGroups((prev) =>
+      prev.includes(group) ? prev.filter((g) => g !== group) : [...prev, group]
+    );
+  };
+
+  const buildQuickTeamName = (ageGroup: string) => {
+    const cleanSuffix = quickSuffix.trim();
+    return cleanSuffix ? `${ageGroup} ${cleanSuffix}` : ageGroup;
+  };
+
+  const handleMoveTeam = async (index: number, direction: 'up' | 'down') => {
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= orderedTeams.length || isReordering) return;
+
+    const updated = [...orderedTeams];
+    const [moved] = updated.splice(index, 1);
+    updated.splice(targetIndex, 0, moved);
+
+    const withOrder = updated.map((team, idx) => ({
+      ...team,
+      sortOrder: idx,
+    }));
+
+    setOrderedTeams(withOrder);
+    setIsReordering(true);
+
+    try {
+      const batch = writeBatch(db);
+      withOrder.forEach((team, idx) => {
+        batch.update(doc(db, 'teams', team.id), { sortOrder: idx });
+      });
+      await batch.commit();
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error saving team order:', error);
+      setOrderedTeams(sortTeams(teams));
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke gemme rækkefølgen for holdene.',
+          'Could not save the team order.'
+        ),
+      });
+    } finally {
+      setIsReordering(false);
+    }
+  };
+
+  const handleQuickCreateTeams = async () => {
+    if (quickAgeGroups.length === 0) {
+      onFeedback({
+        type: 'error',
+        text: tx(lang, 'Vælg mindst én årgang først.', 'Select at least one age group first.'),
+      });
+      return;
+    }
+
+    setIsSubmitting(true);
+    onFeedback(null);
+
+    try {
+      const existingNames = new Set(
+        orderedTeams.map((t) => (t.name || '').trim().toLowerCase())
+      );
+
+      const orderedGroups = ageGroupsList.filter((g) => quickAgeGroups.includes(g));
+      const teamsCol = collection(db, 'teams');
+      const batch = writeBatch(db);
+
+      let createdCount = 0;
+      let skippedCount = 0;
+      const baseOrder = orderedTeams.length;
+
+      orderedGroups.forEach((ageGroup) => {
+        const teamName = buildQuickTeamName(ageGroup);
+        if (existingNames.has(teamName.toLowerCase())) {
+          skippedCount += 1;
+          return;
+        }
+        const newRef = doc(teamsCol);
+        batch.set(newRef, {
+          name: teamName,
+          ageGroup,
+          gender: quickGender,
+          level: quickLevel,
+          clubId: club.id,
+          sortOrder: baseOrder + createdCount,
+          isActive: true,
+          createdAt: serverTimestamp(),
+        });
+        createdCount += 1;
+      });
+
+      if (createdCount === 0) {
+        onFeedback({
+          type: 'error',
+          text: tx(
+            lang,
+            'Alle valgte hold findes allerede i klubben.',
+            'All selected teams already exist in this club.'
+          ),
+        });
+        setIsSubmitting(false);
+        return;
+      }
+
+      await batch.commit();
+
+      const skippedTextDa =
+        skippedCount > 0 ? ` (${skippedCount} sprunget over, da de allerede findes)` : '';
+      const skippedTextEn =
+        skippedCount > 0 ? ` (${skippedCount} skipped as they already exist)` : '';
+
+      onFeedback({
+        type: 'success',
+        text: tx(
+          lang,
+          `${createdCount} hold blev oprettet i ${club.name}${skippedTextDa}.`,
+          `${createdCount} teams were created in ${club.name}${skippedTextEn}.`
+        ),
+      });
+
+      setQuickAgeGroups([]);
+      setQuickSuffix('');
+      setIsQuickTeamOpen(false);
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error quick-creating teams:', error);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Der skete en fejl under hurtig-oprettelse af hold.',
+          'An error occurred while quick-creating teams.'
+        ),
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const handleUserPhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -85,6 +478,7 @@ export default function ClubDetailView({
         gender: newTeam.gender,
         level: newTeam.level,
         clubId: club.id,
+        sortOrder: orderedTeams.length,
         isActive: true,
         createdAt: serverTimestamp(),
       });
@@ -197,6 +591,14 @@ export default function ClubDetailView({
     );
   };
 
+  const orderedQuickPreview = ageGroupsList
+    .filter((g) => quickAgeGroups.includes(g))
+    .map(buildQuickTeamName);
+
+  const sortedContacts = [...contacts].sort(
+    (a, b) => Number(!!b.isPrimary) - Number(!!a.isPrimary)
+  );
+
   return (
     <div className={GLOBAL_SPACING.stack}>
       <div>
@@ -239,21 +641,433 @@ export default function ClubDetailView({
         </span>
       </div>
 
+      {/* KLUBBENS KONTAKTPERSONER */}
+      <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
+        <div
+          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
+        >
+          <div>
+            <span className={UI_CLASSES.label}>
+              {tx(lang, 'Klub-relation & Kontakt', 'Club Relationship & Contacts')}
+            </span>
+            <h3 className="text-xs font-black uppercase tracking-wider text-neutral-900">
+              {tx(lang, 'Kontaktpersoner', 'Contact Persons')} ({sortedContacts.length})
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsAddContactOpen((prev) => !prev)}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-200 bg-white hover:border-orange-500 hover:text-orange-600 text-[10px] font-black uppercase tracking-wider text-neutral-900 transition-colors cursor-pointer"
+          >
+            {isAddContactOpen ? (
+              <X className="w-3.5 h-3.5 text-orange-500" />
+            ) : (
+              <Plus className="w-3.5 h-3.5 text-orange-500" strokeWidth={3} />
+            )}
+            <span>
+              {isAddContactOpen
+                ? tx(lang, 'Luk', 'Close')
+                : tx(lang, 'Tilføj kontaktperson', 'Add Contact Person')}
+            </span>
+          </button>
+        </div>
+
+        {/* TILFØJ KONTAKTPERSON FORMULAR */}
+        {isAddContactOpen && (
+          <div
+            className={`border-b border-neutral-200 bg-neutral-50 space-y-3 ${GLOBAL_SPACING.card}`}
+          >
+            <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 ${GLOBAL_SPACING.grid}`}>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Navn *', 'Name *')}</label>
+                <input
+                  type="text"
+                  className={UI_CLASSES.input}
+                  placeholder={tx(lang, 'Fulde navn', 'Full name')}
+                  value={newContact.name}
+                  onChange={(e) => setNewContact({ ...newContact, name: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>
+                  {tx(lang, 'Funktion / Titel', 'Title / Role')}
+                </label>
+                <input
+                  type="text"
+                  className={UI_CLASSES.input}
+                  placeholder={tx(lang, 'F.eks. Sportschef', 'e.g. Sporting Director')}
+                  value={newContact.role}
+                  onChange={(e) => setNewContact({ ...newContact, role: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Email *', 'Email *')}</label>
+                <input
+                  type="email"
+                  className={UI_CLASSES.input}
+                  placeholder="kontakt@klub.dk"
+                  value={newContact.email}
+                  onChange={(e) => setNewContact({ ...newContact, email: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Telefon', 'Phone')}</label>
+                <input
+                  type="tel"
+                  className={UI_CLASSES.input}
+                  placeholder="+45 12 34 56 78"
+                  value={newContact.phone}
+                  onChange={(e) => setNewContact({ ...newContact, phone: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={contacts.length === 0 || newContact.isPrimary}
+                    disabled={contacts.length === 0}
+                    onChange={(e) =>
+                      setNewContact({ ...newContact, isPrimary: e.target.checked })
+                    }
+                    className="w-3.5 h-3.5 accent-orange-500 rounded cursor-pointer"
+                  />
+                  <span className="text-xs font-bold text-neutral-800">
+                    {tx(lang, 'Sæt som primær kontakt', 'Set as primary contact')}
+                  </span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newContact.alsoCreateAdmin}
+                    onChange={(e) =>
+                      setNewContact({ ...newContact, alsoCreateAdmin: e.target.checked })
+                    }
+                    className="w-3.5 h-3.5 accent-orange-500 rounded cursor-pointer"
+                  />
+                  <span className="text-xs font-bold text-neutral-800">
+                    {tx(lang, 'Opret også som Klub-Admin', 'Also create as Club Admin')}
+                  </span>
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddContact}
+                disabled={isSubmitting}
+                className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-1.5 px-4 rounded-md transition-colors shrink-0 cursor-pointer"
+              >
+                {isSubmitting
+                  ? tx(lang, 'Gemmer...', 'Saving...')
+                  : tx(lang, 'Gem Kontaktperson', 'Save Contact')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* KONTAKTPERSON-KORT */}
+        <div className={GLOBAL_SPACING.card}>
+          {sortedContacts.length > 0 ? (
+            <div className={`grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 ${GLOBAL_SPACING.grid}`}>
+              {sortedContacts.map((contact) => (
+                <div
+                  key={contact.id}
+                  className={`rounded-lg border flex flex-col justify-between gap-2.5 transition-colors ${GLOBAL_SPACING.card} ${
+                    contact.isPrimary
+                      ? 'bg-neutral-950 border-neutral-800 text-white'
+                      : 'bg-neutral-50 border-neutral-200 text-neutral-900'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-black uppercase tracking-wider truncate">
+                            {contact.name}
+                          </span>
+                          {contact.isPrimary && (
+                            <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500 text-white">
+                              {tx(lang, 'Primær', 'Primary')}
+                            </span>
+                          )}
+                        </div>
+                        {contact.role && (
+                          <div
+                            className={`text-[10px] font-bold mt-0.5 ${
+                              contact.isPrimary ? 'text-neutral-400' : 'text-neutral-500'
+                            }`}
+                          >
+                            {contact.role}
+                          </div>
+                        )}
+                      </div>
+                      <UserCheck
+                        className={`w-4 h-4 shrink-0 ${
+                          contact.isPrimary ? 'text-orange-500' : 'text-neutral-400'
+                        }`}
+                      />
+                    </div>
+
+                    <div className="mt-2.5 space-y-1 text-[11px]">
+                      {contact.email && (
+                        <a
+                          href={`mailto:${contact.email}`}
+                          className={`flex items-center gap-1.5 truncate hover:underline ${
+                            contact.isPrimary ? 'text-neutral-200' : 'text-neutral-700'
+                          }`}
+                        >
+                          <Mail className="w-3 h-3 text-orange-500 shrink-0" />
+                          <span className="truncate">{contact.email}</span>
+                        </a>
+                      )}
+                      {contact.phone && (
+                        <a
+                          href={`tel:${contact.phone}`}
+                          className={`flex items-center gap-1.5 hover:underline ${
+                            contact.isPrimary ? 'text-neutral-200' : 'text-neutral-700'
+                          }`}
+                        >
+                          <Phone className="w-3 h-3 text-orange-500 shrink-0" />
+                          <span>{contact.phone}</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    className={`flex items-center justify-between pt-2 border-t ${
+                      contact.isPrimary ? 'border-neutral-800' : 'border-neutral-200'
+                    }`}
+                  >
+                    {!contact.isPrimary ? (
+                      <button
+                        type="button"
+                        onClick={() => handleSetPrimaryContact(contact.id)}
+                        className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-600 hover:text-orange-600 transition-colors cursor-pointer"
+                      >
+                        <Star className="w-3 h-3" />
+                        {tx(lang, 'Gør til primær', 'Make primary')}
+                      </button>
+                    ) : (
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                        {tx(lang, 'Hovedkontakt', 'Main contact')}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveContact(contact.id)}
+                      className={`inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+                        contact.isPrimary
+                          ? 'text-neutral-400 hover:text-orange-500'
+                          : 'text-neutral-500 hover:text-orange-600'
+                      }`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      {tx(lang, 'Fjern', 'Remove')}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-center py-3 text-xs text-neutral-400">
+              {tx(
+                lang,
+                'Ingen kontaktpersoner registreret på denne klub endnu.',
+                'No contact persons registered for this club yet.'
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* HOLD UNDER KLUBBEN */}
       <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
         <div
-          className={`border-b border-neutral-200 bg-neutral-50 flex items-center justify-between ${GLOBAL_SPACING.card}`}
+          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
         >
           <div>
             <span className={UI_CLASSES.label}>
               {tx(lang, 'Klubstruktur', 'Club Structure')}
             </span>
             <h3 className="text-xs font-black uppercase tracking-wider text-neutral-900">
-              {tx(lang, `Hold i ${club.name}`, `Teams in ${club.name}`)}
+              {tx(lang, `Hold i ${club.name}`, `Teams in ${club.name}`)} ({orderedTeams.length})
             </h3>
           </div>
+          <button
+            type="button"
+            onClick={() => setIsQuickTeamOpen((prev) => !prev)}
+            className={`self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+              isQuickTeamOpen
+                ? 'bg-orange-500 text-white hover:bg-orange-600'
+                : 'bg-black text-white hover:bg-neutral-900'
+            }`}
+          >
+            {isQuickTeamOpen ? (
+              <X className="w-3.5 h-3.5" />
+            ) : (
+              <Zap className="w-3.5 h-3.5 text-orange-500" />
+            )}
+            <span>
+              {isQuickTeamOpen
+                ? tx(lang, 'Luk Hurtig-opretter', 'Close Quick Creator')
+                : tx(lang, 'Hurtig-opret flere hold', 'Quick Create Teams')}
+            </span>
+          </button>
         </div>
 
+        {/* HURTIG HOLD-OPRETTER PANEL */}
+        {isQuickTeamOpen && (
+          <div
+            className={`border-b border-neutral-200 bg-neutral-950 text-white ${GLOBAL_SPACING.card} ${GLOBAL_SPACING.stack}`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-neutral-800">
+              <div>
+                <div className="text-[9px] font-bold text-orange-500 uppercase tracking-wider">
+                  {tx(lang, '1-kliks Holdstruktur', '1-Click Team Setup')}
+                </div>
+                <p className="text-[11px] text-neutral-400 mt-0.5">
+                  {tx(
+                    lang,
+                    'Vælg en skabelon eller klik på de årgange, der skal oprettes på én gang.',
+                    'Pick a preset or toggle the age groups you want to create in one batch.'
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {QUICK_TEAM_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setQuickAgeGroups(preset.groups)}
+                    className="px-2.5 py-1 rounded-md border border-neutral-700 bg-neutral-900 hover:border-orange-500 hover:text-orange-500 text-[9px] font-bold uppercase tracking-wider text-neutral-200 transition-colors cursor-pointer"
+                  >
+                    {isEn ? preset.labelEn : preset.labelDa}
+                  </button>
+                ))}
+                {quickAgeGroups.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setQuickAgeGroups([])}
+                    className="px-2 py-1 rounded-md border border-neutral-800 text-[9px] font-bold uppercase tracking-wider text-neutral-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    {tx(lang, 'Ryd', 'Clear')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Årgangs-chips */}
+            <div>
+              <span className="text-[9px] font-bold text-neutral-400 uppercase tracking-tight block mb-2">
+                {tx(lang, 'Vælg årgange', 'Select age groups')} ({quickAgeGroups.length})
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {ageGroupsList.map((group) => {
+                  const isSelected = quickAgeGroups.includes(group);
+                  return (
+                    <button
+                      key={group}
+                      type="button"
+                      onClick={() => toggleQuickAgeGroup(group)}
+                      className={`px-2.5 py-1 rounded-md border text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-orange-500 border-orange-500 text-white shadow-sm'
+                          : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:border-orange-500 hover:text-white'
+                      }`}
+                    >
+                      {group}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Fælles indstillinger for de valgte hold */}
+            <div className={`grid grid-cols-1 sm:grid-cols-3 ${GLOBAL_SPACING.grid}`}>
+              <div>
+                <label className="text-[9px] font-bold text-neutral-400 uppercase mb-1 block tracking-tight">
+                  {tx(lang, 'Køn for valgte hold', 'Gender for selected teams')}
+                </label>
+                <select
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-md px-2.5 py-1.5 text-xs font-bold text-white focus:outline-none focus:border-orange-500"
+                  value={quickGender}
+                  onChange={(e) =>
+                    setQuickGender(e.target.value as 'Male' | 'Female' | 'Mixed')
+                  }
+                >
+                  <option value="Male">{tx(lang, 'Drenge/Herrer', 'Boys / Men')}</option>
+                  <option value="Female">{tx(lang, 'Piger/Kvinder', 'Girls / Women')}</option>
+                  <option value="Mixed">{tx(lang, 'Blandet', 'Mixed')}</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-[9px] font-bold text-neutral-400 uppercase mb-1 block tracking-tight">
+                  {tx(lang, 'Niveau', 'Level')}
+                </label>
+                <select
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-md px-2.5 py-1.5 text-xs font-bold text-white focus:outline-none focus:border-orange-500"
+                  value={quickLevel}
+                  onChange={(e) => setQuickLevel(e.target.value)}
+                >
+                  <option value="Elite">Elite</option>
+                  <option value="Performance">Performance</option>
+                  <option value="Bredde">{tx(lang, 'Bredde', 'Grassroots')}</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-[9px] font-bold text-neutral-400 uppercase mb-1 block tracking-tight">
+                  {tx(lang, 'Navne-tillæg (Valgfrit)', 'Name Suffix (Optional)')}
+                </label>
+                <input
+                  type="text"
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-md px-2.5 py-1.5 text-xs font-medium text-white placeholder:text-neutral-500 focus:outline-none focus:border-orange-500"
+                  placeholder={tx(lang, 'F.eks. Drenge, Piger, Elite', 'e.g. Boys, Girls, Elite')}
+                  value={quickSuffix}
+                  onChange={(e) => setQuickSuffix(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* Forhåndsvisning + Opret-knap */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-neutral-800">
+              <div className="text-[11px] text-neutral-300">
+                {orderedQuickPreview.length > 0 ? (
+                  <>
+                    <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-400 mr-2">
+                      {tx(lang, 'Opretter:', 'Will create:')}
+                    </span>
+                    <span className="font-bold text-white">
+                      {orderedQuickPreview.join(', ')}
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-neutral-500">
+                    {tx(lang, 'Ingen årgange valgt endnu.', 'No age groups selected yet.')}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleQuickCreateTeams}
+                disabled={isSubmitting || quickAgeGroups.length === 0}
+                className="bg-orange-500 hover:bg-orange-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-[10px] font-black uppercase tracking-wider py-2 px-4 rounded-md transition-colors shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                {isSubmitting
+                  ? tx(lang, 'Opretter hold...', 'Creating teams...')
+                  : tx(
+                      lang,
+                      `Opret ${quickAgeGroups.length} valgte hold`,
+                      `Create ${quickAgeGroups.length} selected teams`
+                    )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* OPRET ENKELT HOLD */}
         <div className={`border-b border-neutral-100 bg-white ${GLOBAL_SPACING.card}`}>
           <div
             className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 items-end ${GLOBAL_SPACING.grid}`}
@@ -319,10 +1133,16 @@ export default function ClubDetailView({
           </div>
         </div>
 
+        {/* HOLD-TABEL MED RÆKKEFØLGE-STYRING */}
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-neutral-200">
             <thead className="bg-neutral-50">
               <tr>
+                <th
+                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider w-24`}
+                >
+                  {tx(lang, 'Rækkefølge', 'Order')}
+                </th>
                 <th
                   className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
                 >
@@ -351,8 +1171,37 @@ export default function ClubDetailView({
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-100 bg-white">
-              {teams.map((team: any) => (
+              {orderedTeams.map((team, index) => (
                 <tr key={team.id} className="hover:bg-neutral-50 transition-colors">
+                  <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="text-[10px] font-mono font-bold text-neutral-400 w-4">
+                        {index + 1}
+                      </span>
+                      <div className="inline-flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveTeam(index, 'up')}
+                          disabled={index === 0 || isReordering}
+                          aria-label={tx(lang, 'Flyt op', 'Move up')}
+                          title={tx(lang, 'Flyt op', 'Move up')}
+                          className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          <ChevronUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveTeam(index, 'down')}
+                          disabled={index === orderedTeams.length - 1 || isReordering}
+                          aria-label={tx(lang, 'Flyt ned', 'Move down')}
+                          title={tx(lang, 'Flyt ned', 'Move down')}
+                          className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          <ChevronDown className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </td>
                   <td className={`${GLOBAL_SPACING.cell} text-xs font-bold text-neutral-900`}>
                     {team.name}
                   </td>
@@ -405,10 +1254,10 @@ export default function ClubDetailView({
                   </td>
                 </tr>
               ))}
-              {teams.length === 0 && (
+              {orderedTeams.length === 0 && (
                 <tr>
                   <td
-                    colSpan={5}
+                    colSpan={6}
                     className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
                   >
                     {tx(
@@ -682,7 +1531,12 @@ export default function ClubDetailView({
                         <button
                           type="button"
                           onClick={() =>
-                            onDeleteConfirm({ type: 'user', id: u.id, name: u.name })
+                            onDeleteConfirm({
+                              type: 'user',
+                              id: u.id,
+                              name: u.name || u.email || u.id,
+                              mode: 'soft',
+                            })
                           }
                           className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
                         >
@@ -697,6 +1551,22 @@ export default function ClubDetailView({
                           {tx(lang, 'Gendan', 'Restore')}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDeleteConfirm({
+                            type: 'user',
+                            id: u.id,
+                            name: u.name || u.email || u.id,
+                            mode: 'permanent',
+                          })
+                        }
+                        title={tx(lang, 'Slet permanent', 'Delete permanently')}
+                        aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
+                        className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </td>
                 </tr>

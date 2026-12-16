@@ -27,7 +27,7 @@ import {
 import { useUser } from '@/components/UserContext';
 import UserProfileModal from '@/components/UserProfileModal';
 import { db } from '@/firebase/config';
-import { collection, getDocs, doc, updateDoc } from 'firebase/firestore';
+import { collection, getDocs, doc, updateDoc, deleteDoc } from 'firebase/firestore';
 
 import {
   GLOBAL_SPACING,
@@ -165,21 +165,62 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   const executeSoftDelete = async () => {
     if (!deleteConfirm) return;
     const collectionMap = { club: 'clubs', team: 'teams', user: 'users' } as const;
+    const isPermanent = deleteConfirm.mode === 'permanent';
+
+    if (isPermanent && deleteConfirm.type === 'user') {
+      const targetUser = systemUsers.find((u) => u.id === deleteConfirm.id);
+      const isProtectedOwner =
+        deleteConfirm.id === 'owner-carsten-hilding' ||
+        targetUser?.role === UserRole.DTLOwner ||
+        targetUser?.isOwner;
+
+      if (isProtectedOwner) {
+        setMessage({
+          type: 'error',
+          text: tx(
+            lang,
+            'Ejer-kontoen kan aldrig slettes.',
+            'The Owner account can never be deleted.'
+          ),
+        });
+        setDeleteConfirm(null);
+        return;
+      }
+    }
 
     try {
       const docRef = doc(db, collectionMap[deleteConfirm.type], deleteConfirm.id);
-      await updateDoc(docRef, { isActive: false });
-      setMessage({
-        type: 'success',
-        text: tx(lang, 'Elementet blev flyttet til inaktiv.', 'Item was moved to inactive.'),
-      });
+
+      if (isPermanent) {
+        await deleteDoc(docRef);
+        if (selectedProfileUser?.id === deleteConfirm.id) {
+          setSelectedProfileUser(null);
+        }
+        setMessage({
+          type: 'success',
+          text: tx(
+            lang,
+            `"${deleteConfirm.name}" blev slettet permanent.`,
+            `"${deleteConfirm.name}" was permanently deleted.`
+          ),
+        });
+      } else {
+        await updateDoc(docRef, { isActive: false });
+        setMessage({
+          type: 'success',
+          text: tx(lang, 'Elementet blev flyttet til inaktiv.', 'Item was moved to inactive.'),
+        });
+      }
+
       setDeleteConfirm(null);
       await fetchAllData();
     } catch (error) {
-      console.error('Error deactivating item:', error);
+      console.error('Error deleting/deactivating item:', error);
       setMessage({
         type: 'error',
-        text: tx(lang, 'Kunne ikke deaktivere elementet.', 'Could not deactivate item.'),
+        text: isPermanent
+          ? tx(lang, 'Kunne ikke slette elementet permanent.', 'Could not permanently delete item.')
+          : tx(lang, 'Kunne ikke deaktivere elementet.', 'Could not deactivate item.'),
       });
     }
   };
