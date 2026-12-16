@@ -1,0 +1,599 @@
+// components/super-admin/superAdminConfig.ts
+import {
+  UserRole,
+  SubscriptionLevel,
+  DTLStaffPermissions,
+  FULL_OWNER_PERMISSIONS,
+} from '@/lib/server/data';
+import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+
+// --- ÉN GLOBAL SPACING-REGEL FOR HELE SUPER ADMIN ---
+export const GLOBAL_SPACING = {
+  toolbar: 'px-2 py-1.5 2xl:px-3 2xl:py-2 gap-2 2xl:gap-3',
+  page: 'p-3 lg:p-4 2xl:p-5',
+  stack: 'space-y-3 2xl:space-y-4',
+  grid: 'gap-3 2xl:gap-4',
+  card: 'p-3 2xl:p-4',
+  cell: 'px-3 py-2.5 2xl:px-4 2xl:py-3',
+} as const;
+
+// --- ENSARTEDE DESIGN-KLASSER (Hvid / Sort / Orange - 1-til-1 med Drill Catalog) ---
+export const UI_CLASSES = {
+  label: 'text-[9px] font-bold text-neutral-500 uppercase mb-1 block tracking-tight',
+  input:
+    'w-full bg-neutral-50 border border-neutral-200 rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors',
+  select:
+    'w-full bg-neutral-50 border border-neutral-200 rounded-md px-2.5 py-1.5 text-xs font-bold text-neutral-900 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors',
+} as const;
+
+// --- TYPER ---
+export type ActiveTab = 'dtl_staff' | 'clubs' | 'users' | 'ai' | 'api';
+export type StatusFilter = 'all' | 'active' | 'inactive';
+
+export type DeleteConfirmState = {
+  type: 'club' | 'team' | 'user';
+  id: string;
+  name: string;
+} | null;
+
+export interface GlobalSearchResult {
+  id: string;
+  entityType: 'club' | 'team' | 'dtl_staff' | 'club_user' | 'standalone_user';
+  title: string;
+  subtitle: string;
+  meta: string;
+  isActive: boolean;
+  clubId?: string | null;
+  photoUrl?: string;
+  raw?: any;
+}
+
+export interface FeedbackMessage {
+  type: 'success' | 'error';
+  text: string;
+}
+
+// --- ABONNEMENTER & ROLLER ---
+export const subscriptionLevels: SubscriptionLevel[] = [
+  'Starter',
+  'Advance',
+  'Expert',
+  'Essential',
+  'Growth',
+  'Complete',
+  'Performance',
+  'Elite',
+  'Enterprise',
+  'Federation',
+];
+
+export const individualSubscriptionLevels: SubscriptionLevel[] = [
+  'Starter',
+  'Advance',
+  'Expert',
+];
+
+export const dtlStaffRoles: UserRole[] = [
+  UserRole.DTLOwner,
+  UserRole.DTLCEO,
+  UserRole.DTLCFO,
+  UserRole.DTLAdmin,
+  UserRole.Developer,
+  UserRole.DTLSales,
+  UserRole.DTLSupport,
+  UserRole.DTLContent,
+  UserRole.Tester,
+  UserRole.CustomRole,
+];
+
+export const clubUserRoles: UserRole[] = Object.values(UserRole).filter(
+  (role) => role !== UserRole.Unauthenticated && !dtlStaffRoles.includes(role)
+);
+
+export const roleLabelsDa: Record<UserRole, string> = {
+  [UserRole.Unauthenticated]: 'Ikke logget ind',
+  [UserRole.DTLOwner]: 'Ejer / Founder (Fuld Adgang)',
+  [UserRole.DTLCEO]: 'Direktør (CEO)',
+  [UserRole.DTLCFO]: 'Økonomichef (CFO)',
+  [UserRole.DTLAdmin]: 'Systemadministrator (DTL)',
+  [UserRole.Developer]: 'Systemudvikler (Developer)',
+  [UserRole.DTLSales]: 'Sales & Account Manager',
+  [UserRole.DTLSupport]: 'Customer Support & Onboarding',
+  [UserRole.DTLContent]: 'Fodboldredaktør (Global Content)',
+  [UserRole.Tester]: 'QA & Tester',
+  [UserRole.CustomRole]: 'Specialtilpasset DTL Ansat',
+  [UserRole.ClubOwner]: 'Klubejer',
+  [UserRole.ClubAdmin]: 'Klub Administrator',
+  [UserRole.Management]: 'Ledelse / Bestyrelse',
+  [UserRole.AcademyDirector]: 'Akademichef',
+  [UserRole.HeadOfCoach]: 'Head of Coaching',
+  [UserRole.YouthDevelopmentCoach]: 'Ungdomsudviklingstræner',
+  [UserRole.Coach]: 'Cheftræner',
+  [UserRole.AssistantCoach]: 'Assistenttræner',
+  [UserRole.KeeperCoach]: 'Målmandstræner',
+  [UserRole.TransitionsCoach]: 'Transitionstræner',
+  [UserRole.IndividualCoach]: 'Individuel Træner',
+  [UserRole.DefenseCoach]: 'Forsvarstræner',
+  [UserRole.AttackCoach]: 'Angrebstræner',
+  [UserRole.DeadBallCoach]: 'Dødboldstræner',
+  [UserRole.FitnessCoach]: 'Fysisk Træner',
+  [UserRole.Physio]: 'Fysioterapeut / Lægestab',
+  [UserRole.Analyst]: 'Videoanalytiker',
+  [UserRole.TeamLead]: 'Holdleder',
+  [UserRole.Player]: 'Spiller',
+  [UserRole.Parent]: 'Forælder',
+  [UserRole.Scout]: 'Scout',
+  [UserRole.ExternalPlayer]: 'Ekstern Spiller (Prøve)',
+};
+
+export const roleLabelsEn: Record<UserRole, string> = {
+  [UserRole.Unauthenticated]: 'Unauthenticated',
+  [UserRole.DTLOwner]: 'Owner / Founder (Full Access)',
+  [UserRole.DTLCEO]: 'Chief Executive Officer (CEO)',
+  [UserRole.DTLCFO]: 'Chief Financial Officer (CFO)',
+  [UserRole.DTLAdmin]: 'System Administrator (DTL)',
+  [UserRole.Developer]: 'System Developer',
+  [UserRole.DTLSales]: 'Sales & Account Manager',
+  [UserRole.DTLSupport]: 'Customer Support & Onboarding',
+  [UserRole.DTLContent]: 'Football Editor (Global Content)',
+  [UserRole.Tester]: 'QA & Tester',
+  [UserRole.CustomRole]: 'Custom DTL Staff',
+  [UserRole.ClubOwner]: 'Club Owner',
+  [UserRole.ClubAdmin]: 'Club Administrator',
+  [UserRole.Management]: 'Management / Board',
+  [UserRole.AcademyDirector]: 'Academy Director',
+  [UserRole.HeadOfCoach]: 'Head of Coaching',
+  [UserRole.YouthDevelopmentCoach]: 'Youth Development Coach',
+  [UserRole.Coach]: 'Head Coach',
+  [UserRole.AssistantCoach]: 'Assistant Coach',
+  [UserRole.KeeperCoach]: 'Goalkeeper Coach',
+  [UserRole.TransitionsCoach]: 'Transitions Coach',
+  [UserRole.IndividualCoach]: 'Individual Coach',
+  [UserRole.DefenseCoach]: 'Defensive Coach',
+  [UserRole.AttackCoach]: 'Attacking Coach',
+  [UserRole.DeadBallCoach]: 'Set-Piece Coach',
+  [UserRole.FitnessCoach]: 'Fitness Coach',
+  [UserRole.Physio]: 'Physiotherapist / Medical',
+  [UserRole.Analyst]: 'Video Analyst',
+  [UserRole.TeamLead]: 'Team Manager',
+  [UserRole.Player]: 'Player',
+  [UserRole.Parent]: 'Parent',
+  [UserRole.Scout]: 'Scout',
+  [UserRole.ExternalPlayer]: 'External Trialist',
+};
+
+// --- DTL STAFF PRESET ENGINE (Kun hvid, sort og orange) ---
+export const dtlRolePresets: Record<
+  string,
+  {
+    descriptionDa: string;
+    descriptionEn: string;
+    badgeColor: string;
+    permissions: DTLStaffPermissions;
+  }
+> = {
+  [UserRole.DTLOwner]: {
+    descriptionDa:
+      'Uindskrænket adgang til hele platformen, kildekode-konfiguration, økonomi, AI-kerne og medarbejderstyring.',
+    descriptionEn:
+      'Unrestricted access to the entire platform, core configuration, finance, AI engine, and staff management.',
+    badgeColor: 'bg-neutral-900 text-orange-500 border border-orange-500/30',
+    permissions: FULL_OWNER_PERMISSIONS,
+  },
+  [UserRole.DTLCEO]: {
+    descriptionDa:
+      'Direktionsadgang. Fuld indsigt i økonomi, klubber, brugere og ansatte. Ingen direkte ændring i tekniske API-nøgler.',
+    descriptionEn:
+      'Executive access. Full visibility into finance, clubs, users, and staff. No direct changes to technical API keys.',
+    badgeColor: 'bg-neutral-900 text-white',
+    permissions: {
+      canManageClubs: true,
+      canManageUsers: true,
+      canViewFinances: true,
+      canManageGlobalLibrary: true,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: true,
+      canManageDTLStaff: true,
+    },
+  },
+  [UserRole.DTLCFO]: {
+    descriptionDa:
+      'Økonomi & Finans. Fuld adgang til Revenue Dashboard, fakturering, klub-abonnementer og nøgletal.',
+    descriptionEn:
+      'Finance & Billing. Full access to revenue dashboards, invoicing, club subscriptions, and KPIs.',
+    badgeColor: 'bg-orange-500 text-white',
+    permissions: {
+      canManageClubs: false,
+      canManageUsers: false,
+      canViewFinances: true,
+      canManageGlobalLibrary: false,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: false,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.DTLAdmin]: {
+    descriptionDa:
+      'Daglig driftschef i DTL. Kan styre klubber, brugere, globalt indhold og oprette nye medarbejdere.',
+    descriptionEn:
+      'Daily DTL operations manager. Can manage clubs, users, global content, and create internal staff.',
+    badgeColor: 'bg-neutral-900 text-white',
+    permissions: {
+      canManageClubs: true,
+      canManageUsers: true,
+      canViewFinances: true,
+      canManageGlobalLibrary: true,
+      canManageAICenter: true,
+      canManageAPIGateway: true,
+      canImpersonateUsers: true,
+      canManageDTLStaff: true,
+    },
+  },
+  [UserRole.Developer]: {
+    descriptionDa:
+      'Teknisk arkitekt & udvikler. Fuld adgang til AI Command Center, API Gateway, klub-konfiguration og fejlsøgning.',
+    descriptionEn:
+      'Technical architect & developer. Full access to AI Command Center, API Gateway, club configuration, and debugging.',
+    badgeColor: 'bg-neutral-900 text-white',
+    permissions: {
+      canManageClubs: true,
+      canManageUsers: true,
+      canViewFinances: false,
+      canManageGlobalLibrary: true,
+      canManageAICenter: true,
+      canManageAPIGateway: true,
+      canImpersonateUsers: true,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.DTLSales]: {
+    descriptionDa:
+      'Salg & Onboarding. Kan oprette nye klubber, opgradere abonnementer og se finansielle pakker.',
+    descriptionEn:
+      'Sales & Onboarding. Can create new clubs, upgrade subscriptions, and view commercial plans.',
+    badgeColor: 'bg-orange-500 text-white',
+    permissions: {
+      canManageClubs: true,
+      canManageUsers: false,
+      canViewFinances: true,
+      canManageGlobalLibrary: false,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: false,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.DTLSupport]: {
+    descriptionDa:
+      'Kundeservice. Kan hjælpe klubber med at oprette hold/brugere og bruge Zero-Trust "Log ind som" til support.',
+    descriptionEn:
+      'Customer support. Can assist clubs with teams/users and use Zero-Trust impersonation for troubleshooting.',
+    badgeColor: 'bg-white text-neutral-900 border border-neutral-900',
+    permissions: {
+      canManageClubs: false,
+      canManageUsers: true,
+      canViewFinances: false,
+      canManageGlobalLibrary: false,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: true,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.DTLContent]: {
+    descriptionDa:
+      'Fodboldfaglig specialist. Har kun adgang til at oprette og vedligeholde officielle øvelser og skabeloner i DTL Global.',
+    descriptionEn:
+      'Football content specialist. Access restricted to creating and maintaining official drills and templates in DTL Global.',
+    badgeColor: 'bg-white text-neutral-900 border border-neutral-900',
+    permissions: {
+      canManageClubs: false,
+      canManageUsers: false,
+      canViewFinances: false,
+      canManageGlobalLibrary: true,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: false,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.Tester]: {
+    descriptionDa:
+      'Kvalitetssikring (QA). Kan teste brugerflows og simulere roller uden adgang til økonomi eller medarbejderdata.',
+    descriptionEn:
+      'Quality Assurance (QA). Can test user flows and simulate roles without access to financial or HR data.',
+    badgeColor: 'bg-white text-neutral-900 border border-neutral-300',
+    permissions: {
+      canManageClubs: false,
+      canManageUsers: true,
+      canViewFinances: false,
+      canManageGlobalLibrary: true,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: true,
+      canManageDTLStaff: false,
+    },
+  },
+  [UserRole.CustomRole]: {
+    descriptionDa:
+      'Skræddersyet medarbejderprofil. Vælg præcis de rettigheder i boksen herunder, som personen skal have.',
+    descriptionEn:
+      'Custom staff profile. Select the exact permissions this employee should hold.',
+    badgeColor: 'bg-white text-neutral-900 border border-neutral-300',
+    permissions: {
+      canManageClubs: false,
+      canManageUsers: false,
+      canViewFinances: false,
+      canManageGlobalLibrary: false,
+      canManageAICenter: false,
+      canManageAPIGateway: false,
+      canImpersonateUsers: false,
+      canManageDTLStaff: false,
+    },
+  },
+};
+
+export const permissionLabels: {
+  key: keyof DTLStaffPermissions;
+  labelDa: string;
+  subDa: string;
+  labelEn: string;
+  subEn: string;
+}[] = [
+  {
+    key: 'canManageClubs',
+    labelDa: 'Klub & Licensstyring',
+    subDa: 'Oprette, redigere og lukke klubmiljøer',
+    labelEn: 'Club & License Management',
+    subEn: 'Create, edit, and deactivate club environments',
+  },
+  {
+    key: 'canManageUsers',
+    labelDa: 'Bruger & Hold Support',
+    subDa: 'Oprette og administrere brugere og hold',
+    labelEn: 'User & Team Support',
+    subEn: 'Create and manage club users and teams',
+  },
+  {
+    key: 'canViewFinances',
+    labelDa: 'Økonomi & Fakturering (CFO/Sales)',
+    subDa: 'Indsigt i MRR, betalinger, priser og rabatkoder',
+    labelEn: 'Finance & Billing (CFO/Sales)',
+    subEn: 'Access MRR, payments, plans, and discount codes',
+  },
+  {
+    key: 'canManageGlobalLibrary',
+    labelDa: 'Global Content & Master Drills',
+    subDa: 'Udgive officielle DTL-øvelser og klubskabeloner',
+    labelEn: 'Global Content & Master Drills',
+    subEn: 'Publish official DTL drills and club templates',
+  },
+  {
+    key: 'canManageAICenter',
+    labelDa: 'AI Command Center',
+    subDa: 'Styre AI-modeller, prompts og risikotolerance',
+    labelEn: 'AI Command Center',
+    subEn: 'Configure AI models, prompts, and risk tolerance',
+  },
+  {
+    key: 'canManageAPIGateway',
+    labelDa: 'API & Ecosystem Gateway',
+    subDa: 'Konfigurere Veo, Wyscout og Catapult nøgler',
+    labelEn: 'API & Ecosystem Gateway',
+    subEn: 'Configure Veo, Wyscout, and Catapult integrations',
+  },
+  {
+    key: 'canImpersonateUsers',
+    labelDa: 'Zero-Trust Support (Impersonation)',
+    subDa: 'Kan "logge ind som" en bruger med GDPR-sløring',
+    labelEn: 'Zero-Trust Support (Impersonation)',
+    subEn: 'Sign in as a user with GDPR privacy shielding',
+  },
+  {
+    key: 'canManageDTLStaff',
+    labelDa: 'HR & DTL Medarbejderstyring',
+    subDa: 'Kan oprette og ændre rettigheder for DTL-ansatte',
+    labelEn: 'HR & DTL Staff Management',
+    subEn: 'Create and modify permissions for DTL staff',
+  },
+];
+
+export const ageGroupsList = [
+  'Senior',
+  'U23',
+  'U21',
+  'U19',
+  'U17',
+  'U16',
+  'U15',
+  'U14',
+  'U13',
+  'U12',
+  'U11',
+  'U10',
+  'U9',
+  'U8',
+  'U7',
+  'U6',
+  'U5',
+];
+
+export const countriesList = [
+  { code: 'DK', da: 'Danmark', en: 'Denmark' },
+  { code: 'SE', da: 'Sverige', en: 'Sweden' },
+  { code: 'NO', da: 'Norge', en: 'Norway' },
+  { code: 'FI', da: 'Finland', en: 'Finland' },
+  { code: 'IS', da: 'Island', en: 'Iceland' },
+  { code: 'GB', da: 'Storbritannien', en: 'United Kingdom' },
+  { code: 'DE', da: 'Tyskland', en: 'Germany' },
+  { code: 'NL', da: 'Holland', en: 'Netherlands' },
+  { code: 'BE', da: 'Belgien', en: 'Belgium' },
+  { code: 'FR', da: 'Frankrig', en: 'France' },
+  { code: 'ES', da: 'Spanien', en: 'Spain' },
+  { code: 'IT', da: 'Italien', en: 'Italy' },
+  { code: 'PT', da: 'Portugal', en: 'Portugal' },
+  { code: 'CH', da: 'Schweiz', en: 'Switzerland' },
+  { code: 'AT', da: 'Østrig', en: 'Austria' },
+  { code: 'PL', da: 'Polen', en: 'Poland' },
+  { code: 'US', da: 'USA', en: 'United States' },
+  { code: 'CA', da: 'Canada', en: 'Canada' },
+  { code: 'MX', da: 'Mexico', en: 'Mexico' },
+  { code: 'AU', da: 'Australien', en: 'Australia' },
+  { code: 'NZ', da: 'New Zealand', en: 'New Zealand' },
+];
+
+export const federationsList = [
+  { id: 'dbu', name: 'DBU (Denmark)' },
+  { id: 'svff', name: 'SvFF (Sweden)' },
+  { id: 'nff', name: 'NFF (Norway)' },
+  { id: 'fa', name: 'The FA (England)' },
+  { id: 'dfb', name: 'DFB (Germany)' },
+  { id: 'rfef', name: 'RFEF (Spain)' },
+  { id: 'figc', name: 'FIGC (Italy)' },
+  { id: 'fff', name: 'FFF (France)' },
+  { id: 'knvb', name: 'KNVB (Netherlands)' },
+  { id: 'ussoccer', name: 'US Soccer (USA)' },
+  { id: 'mls', name: 'MLS (USA/Canada)' },
+  { id: 'football_australia', name: 'Football Australia' },
+  { id: 'uefa', name: 'UEFA (Europe)' },
+  { id: 'concacaf', name: 'CONCACAF (North America)' },
+];
+
+export const subscriptionDescriptionsDa: Record<string, string> = {
+  Starter: 'Træner (Basis): Kalender, simpel kommunikation og standard øvelseskatalog.',
+  Advance: 'Træner (Udvidet): Inkluderer simpel readiness og periodisering.',
+  Expert: 'Træner (Premium): Fuld adgang inkl. The Infinite Canvas og avanceret AI.',
+  Essential: 'Breddeklub (Basis): Kalender, fremmøde, standard øvelser og simpel klub-admin.',
+  Growth: "Breddeklub (Udvidet): Tilføjer Readiness (light), kampstatistik og ledelses-KPI'er.",
+  Complete: 'Breddeklub (Premium): The Infinite Canvas, IDP (udviklingsmål) og skadesoversigt.',
+  Performance: 'Akademi (Basis): Avanceret periodisering, fuld fysisk status og scouting-notifikationer.',
+  Elite: 'Akademi (Premium): Dyb AI-taktik, DTL Studio 3D, transitionstræner og fuld rehab-styring.',
+  Enterprise: 'Pro-Klub: Universal XML import, Live-analyse, API-gateway til GPS og AI-prognoser.',
+  Federation: 'Forbunds-licens: Giver adgang til Multi-tenant overvågning af under-klubber.',
+};
+
+export const subscriptionDescriptionsEn: Record<string, string> = {
+  Starter: 'Coach (Basic): Calendar, basic communication, and standard drill catalog.',
+  Advance: 'Coach (Extended): Includes basic readiness tracking and periodization.',
+  Expert: 'Coach (Premium): Full access including The Infinite Canvas and advanced AI.',
+  Essential: 'Grassroots Club (Basic): Calendar, attendance, standard drills, and basic club admin.',
+  Growth: 'Grassroots Club (Extended): Adds Readiness (light), match stats, and leadership KPIs.',
+  Complete: 'Grassroots Club (Premium): The Infinite Canvas, IDP development plans, and injury overview.',
+  Performance: 'Academy (Basic): Advanced periodization, full physical status, and scouting alerts.',
+  Elite: 'Academy (Premium): Deep AI tactics, DTL Studio 3D, transitions tools, and full rehab workflow.',
+  Enterprise: 'Pro Club: Universal XML import, live analysis, GPS API gateway, and AI forecasting.',
+  Federation: 'Federation License: Multi-tenant oversight across affiliated clubs.',
+};
+
+// --- TOMME FORMULAR-SKABELONER ---
+export const EMPTY_STAFF_FORM = {
+  name: '',
+  email: '',
+  title: '',
+  role: UserRole.DTLSales as UserRole,
+  phone: '',
+  birthDate: '',
+  address: '',
+  postalCode: '',
+  city: '',
+  country: 'DK',
+};
+
+export const EMPTY_USER_FORM = {
+  name: '',
+  email: '',
+  title: '',
+  primaryRole: UserRole.Coach,
+  secondaryRoles: [] as UserRole[],
+  subscriptionLevel: 'Starter' as SubscriptionLevel,
+  phone: '',
+  birthDate: '',
+  address: '',
+  postalCode: '',
+  city: '',
+  country: 'DK',
+};
+
+export const EMPTY_CLUB_FORM = {
+  name: '',
+  country: 'DK',
+  subscriptionLevel: 'Essential' as SubscriptionLevel,
+  parentFederationId: '',
+};
+
+export const EMPTY_TEAM_FORM = {
+  name: '',
+  ageGroup: '',
+  gender: 'Male',
+  level: 'Bredde',
+  clubId: '',
+};
+
+// --- HJÆLPEFUNKTIONER ---
+export const tx = (lang: string, da: string, en: string) => (lang === 'en' ? en : da);
+
+export const getRoleLabel = (role: UserRole | string, lang: string) =>
+  (lang === 'en' ? roleLabelsEn[role as UserRole] : roleLabelsDa[role as UserRole]) || role;
+
+export const getSubDescription = (level: string, lang: string) =>
+  (lang === 'en' ? subscriptionDescriptionsEn[level] : subscriptionDescriptionsDa[level]) || '';
+
+export const getCountryName = (code: string, lang: string) => {
+  const found = countriesList.find((c) => c.code === code);
+  return found ? (lang === 'en' ? found.en : found.da) : code;
+};
+
+export const getStatusBadge = (isActive?: boolean) =>
+  isActive !== false
+    ? 'bg-neutral-900 text-white'
+    : 'bg-white text-neutral-500 border border-neutral-300';
+
+export const getFilterBtnStyle = (isActive: boolean) =>
+  `px-2.5 py-1 rounded-md text-[9px] font-bold uppercase tracking-wide border transition-all flex items-center justify-center min-h-[28px] cursor-pointer ${
+    isActive
+      ? 'bg-white border-orange-500 text-orange-500 shadow-sm'
+      : 'bg-white border-neutral-200 text-neutral-500 hover:border-orange-500 hover:text-orange-600'
+  }`;
+
+export const getEntityBadge = (
+  type: GlobalSearchResult['entityType'],
+  lang: string
+) => {
+  switch (type) {
+    case 'club':
+      return { label: tx(lang, 'KLUB', 'CLUB'), style: 'bg-orange-500 text-white' };
+    case 'team':
+      return {
+        label: tx(lang, 'HOLD', 'TEAM'),
+        style: 'bg-white text-neutral-900 border border-neutral-900',
+      };
+    case 'dtl_staff':
+      return {
+        label: tx(lang, 'DTL STAB', 'DTL STAFF'),
+        style: 'bg-neutral-900 text-orange-500 border border-orange-500/30',
+      };
+    case 'club_user':
+      return { label: tx(lang, 'KLUB-BRUGER', 'CLUB USER'), style: 'bg-neutral-900 text-white' };
+    case 'standalone_user':
+      return {
+        label: tx(lang, 'INDIVIDUEL', 'INDIVIDUAL'),
+        style: 'bg-neutral-100 text-neutral-900 border border-neutral-300',
+      };
+  }
+};
+
+export const uploadUserPhoto = async (file: File): Promise<string> => {
+  const storage = getStorage();
+  const storageRef = ref(storage, `users/avatars/${Date.now()}_${file.name}`);
+  const snapshot = await uploadBytes(storageRef, file);
+  return getDownloadURL(snapshot.ref);
+};
+
+export const uploadClubLogo = async (file: File): Promise<string> => {
+  const storage = getStorage();
+  const storageRef = ref(storage, `clubs/logos/${Date.now()}_${file.name}`);
+  const snapshot = await uploadBytes(storageRef, file);
+  return getDownloadURL(snapshot.ref);
+};
