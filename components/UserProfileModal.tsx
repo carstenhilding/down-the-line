@@ -16,9 +16,11 @@ import {
   AlertCircle,
   Trash2,
   Sliders,
+  KeyRound,
 } from 'lucide-react';
 import { DTLUser } from '@/lib/server/data';
 import { db } from '@/firebase/config';
+import { sendUserPasswordReset } from '@/firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 
@@ -102,6 +104,7 @@ export default function UserProfileModal({
   const [removePhoto, setRemovePhoto] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [isSendingReset, setIsSendingReset] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
@@ -144,6 +147,54 @@ export default function UserProfileModal({
     setPhotoFile(null);
     setPhotoPreview('');
     setRemovePhoto(true);
+  };
+
+  const handleSendPasswordReset = async () => {
+    const emailToReset = (formData.email || targetUser.email || '').trim().toLowerCase();
+    if (!emailToReset) {
+      setFeedback({
+        type: 'error',
+        text: tx(
+          'Brugeren mangler en email-adresse.',
+          'This user does not have an email address.'
+        ),
+      });
+      return;
+    }
+
+    setIsSendingReset(true);
+    setFeedback(null);
+
+    try {
+      await sendUserPasswordReset(emailToReset);
+      setFeedback({
+        type: 'success',
+        text: tx(
+          `Mail til nulstilling af adgangskode er sendt til ${emailToReset}.`,
+          `Password reset email has been sent to ${emailToReset}.`
+        ),
+      });
+    } catch (error: any) {
+      console.error('Error sending password reset email:', error);
+      let errorText = tx(
+        'Kunne ikke sende nulstillingsmail. Prøv igen.',
+        'Could not send password reset email. Please try again.'
+      );
+      if (error?.code === 'auth/user-not-found') {
+        errorText = tx(
+          'Denne email findes ikke i Firebase Login endnu.',
+          'This email is not registered in Firebase Auth yet.'
+        );
+      } else if (error?.code === 'auth/invalid-email') {
+        errorText = tx('Email-adressen er ugyldig.', 'The email address is invalid.');
+      }
+      setFeedback({
+        type: 'error',
+        text: errorText,
+      });
+    } finally {
+      setIsSendingReset(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -419,7 +470,7 @@ export default function UserProfileModal({
             </div>
           )}
 
-          {/* LÅST ADGANGS-OVERSIGT (Tydeligt read-only når brugeren selv redigerer) */}
+          {/* LÅST ADGANGS-OVERSIGT + SUPPORT-KNAP TIL NULSTILLING AF KODE */}
           <div
             className={`bg-neutral-50 rounded-lg border border-neutral-200 flex flex-wrap items-center justify-between gap-2 ${MODAL_SPACING.card}`}
           >
@@ -440,11 +491,26 @@ export default function UserProfileModal({
                 </span>
               )}
             </div>
-            {mode === 'self' && (
+
+            {mode === 'self' ? (
               <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-500">
                 <Lock className="w-3 h-3 text-neutral-400" />
                 {tx('Adgange styres af admin', 'Access managed by admin')}
               </span>
+            ) : (
+              formData.email.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSendPasswordReset}
+                  disabled={isSendingReset}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-neutral-300 bg-white hover:border-orange-500 hover:text-orange-600 text-[9px] font-black uppercase tracking-wider text-neutral-900 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <KeyRound className="w-3 h-3 text-orange-500" />
+                  {isSendingReset
+                    ? tx('Sender mail...', 'Sending email...')
+                    : tx('Send ny adgangskode', 'Send password reset')}
+                </button>
+              )
             )}
           </div>
 

@@ -11,6 +11,12 @@ import {
   Camera,
   User as UserIcon,
   Trash2,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Mail,
+  Sparkles,
+  Check,
 } from 'lucide-react';
 import {
   UserRole,
@@ -19,8 +25,16 @@ import {
   DTLStaffPermissions,
   FULL_OWNER_PERMISSIONS,
 } from '@/lib/server/data';
+import { useUser } from '@/components/UserContext';
 import { db } from '@/firebase/config';
-import { collection, addDoc, setDoc, serverTimestamp, doc } from 'firebase/firestore';
+import {
+  createAuthUserAsAdmin,
+  inviteAuthUserAsAdmin,
+  generateStrongPassword,
+  validateStrongPassword,
+  PASSWORD_MIN_LENGTH,
+} from '@/firebase/auth';
+import { setDoc, serverTimestamp, doc } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
@@ -64,14 +78,21 @@ export default function StaffTab({
   onRefreshData,
 }: StaffTabProps) {
   const isEn = lang === 'en';
+  const { user: currentUser } = useUser();
+  const isCurrentUserOwner = currentUser?.role === UserRole.DTLOwner;
 
   const [newStaff, setNewStaff] = useState(EMPTY_STAFF_FORM);
+  const [authMode, setAuthMode] = useState<'invite' | 'manual'>('invite');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [dtlPermissions, setDtlPermissions] = useState<DTLStaffPermissions>(
     dtlRolePresets[UserRole.DTLSales].permissions
   );
   const [staffPhotoFile, setStaffPhotoFile] = useState<File | null>(null);
   const [staffPhotoPreview, setStaffPhotoPreview] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const passwordCheck = validateStrongPassword(staffPassword);
 
   const handleStaffRoleChange = (selectedRole: UserRole) => {
     setNewStaff({ ...newStaff, role: selectedRole });
@@ -86,6 +107,11 @@ export default function StaffTab({
       setStaffPhotoFile(file);
       setStaffPhotoPreview(URL.createObjectURL(file));
     }
+  };
+
+  const handleGenerateStaffPassword = () => {
+    setStaffPassword(generateStrongPassword(16));
+    setShowStaffPassword(true);
   };
 
   const toggleDtlPermission = (permission: keyof DTLStaffPermissions) => {
@@ -152,20 +178,49 @@ export default function StaffTab({
       return;
     }
 
+    if (authMode === 'manual' && !passwordCheck.isValid) {
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          `Adgangskoden skal være mindst ${PASSWORD_MIN_LENGTH} tegn og indeholde både store bogstaver, små bogstaver og tal.`,
+          `Password must be at least ${PASSWORD_MIN_LENGTH} characters and include uppercase, lowercase, and numbers.`
+        ),
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     onFeedback(null);
 
     try {
+      const cleanEmail = newStaff.email.trim().toLowerCase();
+
+      // 1. Opret rigtigt Firebase Auth login (invitation eller stærk manuel kode) uden at logge Super Admin ud
+      let createdUid = '';
+      let inviteSent = false;
+
+      if (authMode === 'invite') {
+        const inviteResult = await inviteAuthUserAsAdmin(cleanEmail);
+        createdUid = inviteResult.uid;
+        inviteSent = inviteResult.inviteSent;
+      } else {
+        const manualResult = await createAuthUserAsAdmin(cleanEmail, staffPassword.trim());
+        createdUid = manualResult.uid;
+      }
+
+      // 2. Upload evt. profilbillede
       let uploadedPhotoUrl = '';
       if (staffPhotoFile) {
         uploadedPhotoUrl = await uploadUserPhoto(staffPhotoFile);
       }
 
-      const usersRef = collection(db, 'users');
+      // 3. Gem DTL-medarbejderen i Firestore koblet til Firebase Auth UID
       const staffData = {
+        authUid: createdUid,
         name: newStaff.name.trim(),
         fullName: newStaff.name.trim(),
-        email: newStaff.email.trim(),
+        email: cleanEmail,
         title: newStaff.title.trim() || getRoleLabel(newStaff.role, lang),
         role: newStaff.role,
         subscriptionLevel: 'Enterprise' as SubscriptionLevel,
@@ -185,26 +240,73 @@ export default function StaffTab({
         createdAt: serverTimestamp(),
       };
 
-      await addDoc(usersRef, staffData);
+      await setDoc(doc(db, 'users', createdUid), staffData);
+
+      const roleText = getRoleLabel(newStaff.role, lang);
+      const successText =
+        authMode === 'invite'
+          ? inviteSent
+            ? tx(
+                lang,
+                `DTL-medarbejder "${newStaff.name}" (${roleText}) blev oprettet, og mail til valg af adgangskode er sendt til ${cleanEmail}.`,
+                `DTL staff member "${newStaff.name}" (${roleText}) was created, and a password setup email was sent to ${cleanEmail}.`
+              )
+            : tx(
+                lang,
+                `DTL-medarbejder "${newStaff.name}" (${roleText}) blev oprettet (${cleanEmail}), men invitationsmailen kunne ikke sendes automatisk.`,
+                `DTL staff member "${newStaff.name}" (${roleText}) was created (${cleanEmail}), but the invite email could not be sent automatically.`
+              )
+          : tx(
+              lang,
+              `DTL-medarbejder "${newStaff.name}" (${roleText}) blev oprettet med login (${cleanEmail}).`,
+              `DTL staff member "${newStaff.name}" (${roleText}) was created with login (${cleanEmail}).`
+            );
+
       onFeedback({
         type: 'success',
-        text: tx(
-          lang,
-          `DTL-medarbejder "${newStaff.name}" (${getRoleLabel(newStaff.role, lang)}) blev oprettet.`,
-          `DTL staff member "${newStaff.name}" (${getRoleLabel(newStaff.role, lang)}) was created.`
-        ),
+        text: successText,
       });
+
       setNewStaff(EMPTY_STAFF_FORM);
+      setAuthMode('invite');
+      setStaffPassword('');
+      setShowStaffPassword(false);
       setStaffPhotoFile(null);
       setStaffPhotoPreview(null);
       setDtlPermissions(dtlRolePresets[UserRole.DTLSales].permissions);
       onCloseCreatePanel();
       await onRefreshData();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error creating DTL staff:', error);
+      let errorText = tx(
+        lang,
+        'Kunne ikke oprette medarbejderen.',
+        'Could not create staff member.'
+      );
+
+      if (error?.code === 'auth/email-already-in-use') {
+        errorText = tx(
+          lang,
+          'Denne email findes allerede i Firebase Login. Brug en anden email.',
+          'This email is already registered in Firebase Auth. Please use another email.'
+        );
+      } else if (error?.code === 'auth/invalid-email') {
+        errorText = tx(
+          lang,
+          'Email-adressen er ugyldig.',
+          'The email address is invalid.'
+        );
+      } else if (error?.code === 'auth/weak-password') {
+        errorText = tx(
+          lang,
+          `Adgangskoden er for svag. Brug mindst ${PASSWORD_MIN_LENGTH} tegn.`,
+          `The password is too weak. Use at least ${PASSWORD_MIN_LENGTH} characters.`
+        );
+      }
+
       onFeedback({
         type: 'error',
-        text: tx(lang, 'Kunne ikke oprette medarbejderen.', 'Could not create staff member.'),
+        text: errorText,
       });
     } finally {
       setIsSubmitting(false);
@@ -274,18 +376,22 @@ export default function StaffTab({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            handleEnsureOwnerProfile();
-          }}
-          disabled={isSubmitting}
-          className="bg-white hover:bg-orange-500 hover:text-white text-neutral-900 text-[10px] font-black uppercase tracking-wider py-1.5 px-3 rounded-md transition-colors shrink-0 flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
-          {tx(lang, 'Synkroniser Ejer-Profil', 'Sync Owner Profile')}
-        </button>
+
+        {/* Teknisk synkroniseringsknap: Kun synlig for Ejer */}
+        {isCurrentUserOwner && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleEnsureOwnerProfile();
+            }}
+            disabled={isSubmitting}
+            className="bg-white hover:bg-orange-500 hover:text-white text-neutral-900 text-[10px] font-black uppercase tracking-wider py-1.5 px-3 rounded-md transition-colors shrink-0 flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
+            {tx(lang, 'Synkroniser Ejer-Profil', 'Sync Owner Profile')}
+          </button>
+        )}
       </div>
 
       {/* OPRET DTL MEDARBEJDER */}
@@ -355,6 +461,8 @@ export default function StaffTab({
                     </label>
                     <input
                       type="text"
+                      name="dtl-new-staff-name"
+                      autoComplete="off"
                       className={UI_CLASSES.input}
                       placeholder={tx(lang, 'F.eks. Anders Jensen', 'e.g. Alex Taylor')}
                       value={newStaff.name}
@@ -368,11 +476,138 @@ export default function StaffTab({
                     </label>
                     <input
                       type="email"
+                      name="dtl-new-staff-email"
+                      autoComplete="off"
                       className={UI_CLASSES.input}
                       placeholder="name@downtheline.com"
                       value={newStaff.email}
                       onChange={(e) => setNewStaff({ ...newStaff, email: e.target.value })}
                     />
+                  </div>
+
+                  {/* SIKKER LOGIN-OPSÆTNING */}
+                  <div className="sm:col-span-2 bg-neutral-50 border border-neutral-200 rounded-md p-2.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={UI_CLASSES.label}>
+                        {tx(lang, 'Login & Adgangskode', 'Login & Password')}
+                      </span>
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                        {authMode === 'invite'
+                          ? tx(lang, 'Online-standard', 'Online standard')
+                          : tx(lang, `Min. ${PASSWORD_MIN_LENGTH} tegn`, `Min. ${PASSWORD_MIN_LENGTH} chars`)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-neutral-200/70 p-0.5 rounded-md">
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode('invite')}
+                        className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          authMode === 'invite'
+                            ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                            : 'text-neutral-600 hover:text-neutral-900'
+                        }`}
+                      >
+                        <Mail className="w-3 h-3 shrink-0" />
+                        <span>{tx(lang, 'Send invitationsmail', 'Send invite email')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode('manual')}
+                        className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          authMode === 'manual'
+                            ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                            : 'text-neutral-600 hover:text-neutral-900'
+                        }`}
+                      >
+                        <KeyRound className="w-3 h-3 shrink-0" />
+                        <span>{tx(lang, 'Sæt kode manuelt (Test)', 'Manual password (Test)')}</span>
+                      </button>
+                    </div>
+
+                    {authMode === 'invite' ? (
+                      <p className="text-[11px] text-neutral-600 leading-relaxed">
+                        {tx(
+                          lang,
+                          'Anbefalet til rigtige medarbejdere: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og medarbejderen modtager en mail til selv at vælge sin adgangskode.',
+                          'Recommended for real staff: The account is created with a random background secret, and the employee receives an email to set their own password.'
+                        )}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[9px] font-bold uppercase tracking-tight text-neutral-500">
+                            {tx(lang, 'Stærk Adgangskode *', 'Strong Password *')}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleGenerateStaffPassword}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black hover:bg-neutral-800 text-white text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                          >
+                            <Sparkles className="w-2.5 h-2.5 text-orange-500" />
+                            {tx(lang, 'Generer stærk kode', 'Generate strong')}
+                          </button>
+                        </div>
+
+                        <div className="relative">
+                          <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type={showStaffPassword ? 'text' : 'password'}
+                            name="dtl-new-staff-password"
+                            autoComplete="new-password"
+                            className={`${UI_CLASSES.input} pl-8 pr-8 font-mono`}
+                            placeholder={tx(lang, 'Min. 12 tegn (A-z + 0-9)', 'Min. 12 chars (A-z + 0-9)')}
+                            value={staffPassword}
+                            onChange={(e) => setStaffPassword(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowStaffPassword((prev) => !prev)}
+                            aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                          >
+                            {showStaffPassword ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            {
+                              ok: passwordCheck.hasMinLength,
+                              label: tx(lang, `${PASSWORD_MIN_LENGTH}+ tegn`, `${PASSWORD_MIN_LENGTH}+ chars`),
+                            },
+                            {
+                              ok: passwordCheck.hasUppercase,
+                              label: tx(lang, 'Stort bogstav', 'Uppercase'),
+                            },
+                            {
+                              ok: passwordCheck.hasLowercase,
+                              label: tx(lang, 'Lille bogstav', 'Lowercase'),
+                            },
+                            {
+                              ok: passwordCheck.hasNumber,
+                              label: tx(lang, 'Tal', 'Number'),
+                            },
+                          ].map((req) => (
+                            <span
+                              key={req.label}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-tight border ${
+                                req.ok
+                                  ? 'bg-neutral-900 border-neutral-900 text-orange-400'
+                                  : 'bg-white border-neutral-200 text-neutral-400'
+                              }`}
+                            >
+                              {req.ok && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                              {req.label}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -564,6 +799,8 @@ export default function StaffTab({
               >
                 {isSubmitting
                   ? tx(lang, 'Opretter...', 'Creating...')
+                  : authMode === 'invite'
+                  ? tx(lang, 'Opret & Send Invitation', 'Create & Send Invite')
                   : tx(lang, 'Opret DTL Medarbejder', 'Create DTL Staff')}
               </button>
             </div>

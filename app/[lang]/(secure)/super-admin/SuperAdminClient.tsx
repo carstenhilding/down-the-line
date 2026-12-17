@@ -27,7 +27,14 @@ import {
 import { useUser } from '@/components/UserContext';
 import UserProfileModal from '@/components/UserProfileModal';
 import { db } from '@/firebase/config';
-import { collection, getDocs, doc, updateDoc, deleteDoc } from 'firebase/firestore';
+import {
+  collection,
+  getDocs,
+  doc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+} from 'firebase/firestore';
 
 import {
   GLOBAL_SPACING,
@@ -42,6 +49,8 @@ import {
   getRoleLabel,
   getCountryName,
   getFilterBtnStyle,
+  getEffectiveDtlPermissions,
+  canAccessSuperAdminTab,
 } from '@/components/super-admin/superAdminConfig';
 import DeleteConfirmModal from '@/components/super-admin/DeleteConfirmModal';
 import EditStaffPermissionsModal from '@/components/super-admin/EditStaffPermissionsModal';
@@ -58,6 +67,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dtl_staff');
   const [selectedClubId, setSelectedClubId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [isCreatePanelOpen, setIsCreatePanelOpen] = useState(false);
@@ -121,8 +131,71 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // --- AKTIVE DTL-RETTIGHEDER & SYNLIGE FANER ---
+  const effectivePermissions = useMemo(
+    () => getEffectiveDtlPermissions(user),
+    [user]
+  );
+
+  const allTabs = useMemo<
+    {
+      id: ActiveTab;
+      label: string;
+      icon: React.ComponentType<{ className?: string }>;
+    }[]
+  >(
+    () => [
+      { id: 'dtl_staff', label: tx(lang, 'DTL Stab', 'DTL Staff'), icon: Shield },
+      { id: 'clubs', label: tx(lang, 'Klubber', 'Clubs'), icon: Building2 },
+      { id: 'users', label: tx(lang, 'Individuelle', 'Individuals'), icon: Users },
+      { id: 'ai', label: tx(lang, 'AI Center', 'AI Center'), icon: Cpu },
+      { id: 'api', label: tx(lang, 'API Gateway', 'API Gateway'), icon: Plug },
+    ],
+    [lang]
+  );
+
+  const visibleTabs = useMemo(
+    () => allTabs.filter((tab) => canAccessSuperAdminTab(tab.id, effectivePermissions)),
+    [allTabs, effectivePermissions]
+  );
+
+  const canAccessClubsTab = canAccessSuperAdminTab('clubs', effectivePermissions);
+  const canAccessUsersTab = canAccessSuperAdminTab('users', effectivePermissions);
+
+  const q = searchQuery.trim().toLowerCase();
+  const isGlobalSearchActive = q.length > 0;
+
+  const canCreateOnTab =
+    !selectedClubId &&
+    !isGlobalSearchActive &&
+    ((activeTab === 'dtl_staff' && effectivePermissions.canManageDTLStaff) ||
+      (activeTab === 'clubs' && effectivePermissions.canManageClubs) ||
+      (activeTab === 'users' && effectivePermissions.canManageUsers));
+
+  // Skift automatisk til første tilladte fane, hvis aktiv fane ikke er tilladt
+  useEffect(() => {
+    if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === activeTab)) {
+      setActiveTab(visibleTabs[0].id);
+      setSelectedClubId(null);
+      setIsCreatePanelOpen(false);
+    }
+  }, [visibleTabs, activeTab]);
+
+  useEffect(() => {
+    if (selectedClubId && !canAccessClubsTab) {
+      setSelectedClubId(null);
+    }
+  }, [selectedClubId, canAccessClubsTab]);
+
+  useEffect(() => {
+    if (isCreatePanelOpen && !canCreateOnTab) {
+      setIsCreatePanelOpen(false);
+    }
+  }, [isCreatePanelOpen, canCreateOnTab]);
+
   // --- HANDLERS ---
   const handleTabChange = (tab: ActiveTab) => {
+    if (!canAccessSuperAdminTab(tab, effectivePermissions)) return;
     setActiveTab(tab);
     setSelectedClubId(null);
     setIsCreatePanelOpen(false);
@@ -130,7 +203,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   };
 
   const handleSaveStaffEdit = async () => {
-    if (!editingStaff) return;
+    if (!editingStaff || !effectivePermissions.canManageDTLStaff) return;
     setIsSavingPermissions(true);
     setMessage(null);
 
@@ -162,8 +235,32 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     }
   };
 
+  const canMutateTarget = (type: 'club' | 'team' | 'user', id: string) => {
+    if (type === 'club') return effectivePermissions.canManageClubs;
+    if (type === 'team') return effectivePermissions.canManageUsers;
+    const target = systemUsers.find((u) => u.id === id);
+    const isTargetStaff =
+      !!target && (target.isDTLStaff || dtlStaffRoles.includes(target.role));
+    return isTargetStaff
+      ? effectivePermissions.canManageDTLStaff
+      : effectivePermissions.canManageUsers;
+  };
+
   const executeSoftDelete = async () => {
     if (!deleteConfirm) return;
+    if (!canMutateTarget(deleteConfirm.type, deleteConfirm.id)) {
+      setMessage({
+        type: 'error',
+        text: tx(
+          lang,
+          'Du har ikke rettighed til at udføre denne handling.',
+          'You do not have permission to perform this action.'
+        ),
+      });
+      setDeleteConfirm(null);
+      return;
+    }
+
     const collectionMap = { club: 'clubs', team: 'teams', user: 'users' } as const;
     const isPermanent = deleteConfirm.mode === 'permanent';
 
@@ -189,6 +286,71 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     }
 
     try {
+      // Permanent sletning af inaktiv klub (sletter klub + tilknyttede hold + klub-brugere)
+      if (isPermanent && deleteConfirm.type === 'club') {
+        const targetClub = clubs.find((c) => c.id === deleteConfirm.id);
+        if (targetClub && targetClub.isActive !== false) {
+          setMessage({
+            type: 'error',
+            text: tx(
+              lang,
+              'Klubben skal deaktiveres først, før den kan slettes permanent.',
+              'The club must be deactivated first before it can be permanently deleted.'
+            ),
+          });
+          setDeleteConfirm(null);
+          return;
+        }
+
+        const clubTeamsToDelete = teams.filter((t) => t.clubId === deleteConfirm.id);
+        const clubUsersToDelete = systemUsers.filter((u) => {
+          if (u.clubId !== deleteConfirm.id) return false;
+          const isProtected =
+            u.id === 'owner-carsten-hilding' ||
+            u.role === UserRole.DTLOwner ||
+            u.isOwner ||
+            u.isDTLStaff ||
+            dtlStaffRoles.includes(u.role);
+          return !isProtected;
+        });
+
+        const refsToDelete = [
+          doc(db, 'clubs', deleteConfirm.id),
+          ...clubTeamsToDelete.map((t) => doc(db, 'teams', t.id)),
+          ...clubUsersToDelete.map((u) => doc(db, 'users', u.id)),
+        ];
+
+        const CHUNK_SIZE = 450;
+        for (let i = 0; i < refsToDelete.length; i += CHUNK_SIZE) {
+          const batch = writeBatch(db);
+          refsToDelete.slice(i, i + CHUNK_SIZE).forEach((ref) => batch.delete(ref));
+          await batch.commit();
+        }
+
+        if (selectedClubId === deleteConfirm.id) {
+          setSelectedClubId(null);
+        }
+        if (
+          selectedProfileUser &&
+          clubUsersToDelete.some((u) => u.id === selectedProfileUser.id)
+        ) {
+          setSelectedProfileUser(null);
+        }
+
+        setMessage({
+          type: 'success',
+          text: tx(
+            lang,
+            `Klubben "${deleteConfirm.name}" blev slettet permanent (${clubTeamsToDelete.length} hold og ${clubUsersToDelete.length} brugere fjernet).`,
+            `Club "${deleteConfirm.name}" was permanently deleted (${clubTeamsToDelete.length} teams and ${clubUsersToDelete.length} users removed).`
+          ),
+        });
+
+        setDeleteConfirm(null);
+        await fetchAllData();
+        return;
+      }
+
       const docRef = doc(db, collectionMap[deleteConfirm.type], deleteConfirm.id);
 
       if (isPermanent) {
@@ -226,6 +388,18 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   };
 
   const handleRestore = async (type: 'club' | 'team' | 'user', id: string) => {
+    if (!canMutateTarget(type, id)) {
+      setMessage({
+        type: 'error',
+        text: tx(
+          lang,
+          'Du har ikke rettighed til at gendanne dette element.',
+          'You do not have permission to restore this item.'
+        ),
+      });
+      return;
+    }
+
     const collectionMap = { club: 'clubs', team: 'teams', user: 'users' } as const;
 
     try {
@@ -255,9 +429,6 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     [statusFilter]
   );
 
-  const q = searchQuery.trim().toLowerCase();
-  const isGlobalSearchActive = q.length > 0;
-
   const clubNameMap = useMemo(() => {
     const map: Record<string, string> = {};
     clubs.forEach((c) => {
@@ -281,55 +452,62 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     if (!q) return [];
     const results: GlobalSearchResult[] = [];
 
-    clubs.forEach((c: any) => {
-      if (!matchesStatus(c.isActive)) return;
-      const cCountry = getCountryName(c.country || '', lang);
-      const hit =
-        (c.name || '').toLowerCase().includes(q) ||
-        (c.id || '').toLowerCase().includes(q) ||
-        (c.country || '').toLowerCase().includes(q) ||
-        cCountry.toLowerCase().includes(q) ||
-        (c.subscriptionLevel || '').toLowerCase().includes(q);
-      if (hit) {
-        results.push({
-          id: c.id,
-          entityType: 'club',
-          title: c.name || tx(lang, 'Unavngivet klub', 'Unnamed club'),
-          subtitle: `${cCountry} · ID: ${c.id}`,
-          meta: c.subscriptionLevel || '',
-          isActive: c.isActive !== false,
-          clubId: c.id,
-          photoUrl: c.logoUrl || '',
-          raw: c,
-        });
-      }
-    });
+    if (canAccessClubsTab) {
+      clubs.forEach((c: any) => {
+        if (!matchesStatus(c.isActive)) return;
+        const cCountry = getCountryName(c.country || '', lang);
+        const hit =
+          (c.name || '').toLowerCase().includes(q) ||
+          (c.id || '').toLowerCase().includes(q) ||
+          (c.country || '').toLowerCase().includes(q) ||
+          cCountry.toLowerCase().includes(q) ||
+          (c.subscriptionLevel || '').toLowerCase().includes(q);
+        if (hit) {
+          results.push({
+            id: c.id,
+            entityType: 'club',
+            title: c.name || tx(lang, 'Unavngivet klub', 'Unnamed club'),
+            subtitle: `${cCountry} · ID: ${c.id}`,
+            meta: c.subscriptionLevel || '',
+            isActive: c.isActive !== false,
+            clubId: c.id,
+            photoUrl: c.logoUrl || '',
+            raw: c,
+          });
+        }
+      });
 
-    teams.forEach((t: any) => {
-      if (!matchesStatus(t.isActive)) return;
-      const parentClub = clubNameMap[t.clubId] || t.clubId || '';
-      const hit =
-        (t.name || '').toLowerCase().includes(q) ||
-        (t.ageGroup || '').toLowerCase().includes(q) ||
-        (t.level || '').toLowerCase().includes(q) ||
-        parentClub.toLowerCase().includes(q);
-      if (hit) {
-        results.push({
-          id: t.id,
-          entityType: 'team',
-          title: t.name || tx(lang, 'Unavngivet hold', 'Unnamed team'),
-          subtitle: `${parentClub}${t.ageGroup ? ` · ${t.ageGroup}` : ''}`,
-          meta: t.level || '',
-          isActive: t.isActive !== false,
-          clubId: t.clubId,
-          raw: t,
-        });
-      }
-    });
+      teams.forEach((t: any) => {
+        if (!matchesStatus(t.isActive)) return;
+        const parentClub = clubNameMap[t.clubId] || t.clubId || '';
+        const hit =
+          (t.name || '').toLowerCase().includes(q) ||
+          (t.ageGroup || '').toLowerCase().includes(q) ||
+          (t.level || '').toLowerCase().includes(q) ||
+          parentClub.toLowerCase().includes(q);
+        if (hit) {
+          results.push({
+            id: t.id,
+            entityType: 'team',
+            title: t.name || tx(lang, 'Unavngivet hold', 'Unnamed team'),
+            subtitle: `${parentClub}${t.ageGroup ? ` · ${t.ageGroup}` : ''}`,
+            meta: t.level || '',
+            isActive: t.isActive !== false,
+            clubId: t.clubId,
+            raw: t,
+          });
+        }
+      });
+    }
 
     systemUsers.forEach((u: any) => {
       if (!matchesStatus(u.isActive)) return;
       const isStaff = u.isDTLStaff || dtlStaffRoles.includes(u.role);
+
+      if (isStaff && !effectivePermissions.canManageDTLStaff) return;
+      if (!isStaff && u.clubId && !canAccessClubsTab) return;
+      if (!isStaff && !u.clubId && !canAccessUsersTab) return;
+
       const uRole = getRoleLabel(u.role, lang);
       const uClub = u.clubId ? clubNameMap[u.clubId] || '' : '';
       const hit =
@@ -358,7 +536,18 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     });
 
     return results;
-  }, [q, clubs, teams, systemUsers, matchesStatus, clubNameMap, lang]);
+  }, [
+    q,
+    clubs,
+    teams,
+    systemUsers,
+    matchesStatus,
+    clubNameMap,
+    lang,
+    canAccessClubsTab,
+    canAccessUsersTab,
+    effectivePermissions.canManageDTLStaff,
+  ]);
 
   const dtlStaffMembers = useMemo(
     () =>
@@ -384,6 +573,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
   const handleOpenSearchResult = (item: GlobalSearchResult) => {
     if ((item.entityType === 'club' || item.entityType === 'team') && item.clubId) {
+      if (!canAccessClubsTab) return;
       setActiveTab('clubs');
       setSelectedClubId(item.clubId);
       setSearchQuery('');
@@ -432,25 +622,41 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     );
   }
 
+  // --- DTL-ROLLE UDEN SUPER ADMIN-FANER (f.eks. Fodboldredaktør / DTLContent) ---
+  if (visibleTabs.length === 0) {
+    return (
+      <div
+        className={`h-full flex items-center justify-center bg-[#F8FAFC] text-neutral-900 ${GLOBAL_SPACING.page}`}
+      >
+        <div
+          className={`bg-white rounded-lg border border-neutral-200 shadow-sm max-w-md w-full text-center ${GLOBAL_SPACING.card}`}
+        >
+          <div className="w-10 h-10 bg-black text-orange-500 rounded-lg flex items-center justify-center mx-auto mb-3">
+            <Shield className="w-4 h-4" />
+          </div>
+          <h1 className="text-sm font-black uppercase tracking-wider text-neutral-900">
+            {tx(lang, 'Ingen Super Admin-faner tildelt', 'No Super Admin Tabs Assigned')}
+          </h1>
+          <p className="text-xs text-neutral-500 mt-1.5 mb-4">
+            {tx(
+              lang,
+              `Din nuværende rolle (${getRoleLabel(user.role, lang)}) har ikke adgang til backoffice-fanerne i Super Admin.`,
+              `Your current role (${getRoleLabel(user.role, lang)}) does not have access to backoffice tabs in Super Admin.`
+            )}
+          </p>
+          <Link
+            href={`/${lang}/dashboard`}
+            className="bg-black hover:bg-neutral-900 text-white text-[10px] 2xl:text-xs font-black uppercase tracking-wider py-2 px-4 rounded-lg transition-colors inline-block w-full"
+          >
+            {tx(lang, 'Tilbage til kontrolpanel', 'Back to Dashboard')}
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   const selectedClub = clubs.find((c) => c.id === selectedClubId);
   const activeFiltersCount = statusFilter !== 'all' ? 1 : 0;
-
-  const tabs: {
-    id: ActiveTab;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }[] = [
-    { id: 'dtl_staff', label: tx(lang, 'DTL Stab', 'DTL Staff'), icon: Shield },
-    { id: 'clubs', label: tx(lang, 'Klubber', 'Clubs'), icon: Building2 },
-    { id: 'users', label: tx(lang, 'Individuelle', 'Individuals'), icon: Users },
-    { id: 'ai', label: tx(lang, 'AI Center', 'AI Center'), icon: Cpu },
-    { id: 'api', label: tx(lang, 'API Gateway', 'API Gateway'), icon: Plug },
-  ];
-
-  const canCreateOnTab =
-    !selectedClubId &&
-    !isGlobalSearchActive &&
-    (activeTab === 'dtl_staff' || activeTab === 'clubs' || activeTab === 'users');
 
   const createBtnLabel =
     activeTab === 'dtl_staff'
@@ -469,10 +675,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       <div
         className={`sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-neutral-200 flex flex-col lg:flex-row items-stretch lg:items-center justify-between shrink-0 shadow-sm isolate overflow-visible transition-all duration-300 ${GLOBAL_SPACING.toolbar}`}
       >
-        {/* Venstre: Pill-navigation */}
+        {/* Venstre: Pill-navigation (kun tilladte faner) */}
         <div className="flex items-center w-full lg:w-auto overflow-x-auto no-scrollbar">
           <div className="flex bg-neutral-100 rounded-md 2xl:rounded-lg p-0.5 2xl:p-1 shrink-0 w-full lg:w-auto justify-between lg:justify-start gap-0.5 2xl:gap-1">
-            {tabs.map((tab) => {
+            {visibleTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive =
                 activeTab === tab.id && !selectedClubId && !isGlobalSearchActive;
@@ -512,6 +718,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
             />
             <input
               type="text"
+              name="dtl-global-search"
+              autoComplete="off"
+              readOnly={!isSearchFocused}
+              onFocus={() => setIsSearchFocused(true)}
+              onBlur={() => setIsSearchFocused(false)}
               placeholder={tx(
                 lang,
                 'Søg globalt: klub, hold, bruger...',
@@ -703,7 +914,9 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
               fetchAllData();
             }}
             onOpenPermissions={
-              isSelectedProfileDtlStaff && selectedProfileUser
+              isSelectedProfileDtlStaff &&
+              selectedProfileUser &&
+              effectivePermissions.canManageDTLStaff
                 ? () => {
                     const target = selectedProfileUser;
                     const isOwnerRow =
@@ -745,17 +958,23 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
               onClearSearch={() => setSearchQuery('')}
               onOpenResult={handleOpenSearchResult}
               onOpenClub={(clubId) => {
+                if (!canAccessClubsTab) return;
                 setActiveTab('clubs');
                 setSelectedClubId(clubId);
                 setSearchQuery('');
               }}
             />
-          ) : selectedClubId && selectedClub ? (
+          ) : selectedClubId && selectedClub && canAccessClubsTab ? (
             <ClubDetailView
               club={selectedClub}
               teams={teams.filter((t) => t.clubId === selectedClubId)}
               clubUsers={systemUsers.filter((u) => u.clubId === selectedClubId)}
               lang={lang}
+              canManageClubs={effectivePermissions.canManageClubs}
+              canManageUsers={effectivePermissions.canManageUsers}
+              canManageSubscription={
+                effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
+              }
               onBack={() => setSelectedClubId(null)}
               onSelectProfileUser={setSelectedProfileUser}
               onDeleteConfirm={setDeleteConfirm}
@@ -765,89 +984,99 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
             />
           ) : (
             <>
-              {activeTab === 'dtl_staff' && (
-                <StaffTab
-                  lang={lang}
-                  ownerRecord={ownerRecord}
-                  dtlStaffMembers={dtlStaffMembers}
-                  isCreatePanelOpen={isCreatePanelOpen}
-                  onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                  onSelectProfileUser={setSelectedProfileUser}
-                  onEditStaffPermissions={setEditingStaff}
-                  onDeleteConfirm={setDeleteConfirm}
-                  onRestoreUser={(id) => handleRestore('user', id)}
-                  onFeedback={setMessage}
-                  onRefreshData={fetchAllData}
-                />
-              )}
+              {activeTab === 'dtl_staff' &&
+                canAccessSuperAdminTab('dtl_staff', effectivePermissions) && (
+                  <StaffTab
+                    lang={lang}
+                    ownerRecord={ownerRecord}
+                    dtlStaffMembers={dtlStaffMembers}
+                    isCreatePanelOpen={isCreatePanelOpen}
+                    onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
+                    onSelectProfileUser={setSelectedProfileUser}
+                    onEditStaffPermissions={setEditingStaff}
+                    onDeleteConfirm={setDeleteConfirm}
+                    onRestoreUser={(id) => handleRestore('user', id)}
+                    onFeedback={setMessage}
+                    onRefreshData={fetchAllData}
+                  />
+                )}
 
-              {activeTab === 'clubs' && (
-                <ClubsTab
-                  lang={lang}
-                  clubs={filteredClubs}
-                  isCreatePanelOpen={isCreatePanelOpen}
-                  onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                  onSelectClub={setSelectedClubId}
-                  onDeleteConfirm={setDeleteConfirm}
-                  onRestoreClub={(id) => handleRestore('club', id)}
-                  onFeedback={setMessage}
-                  onRefreshData={fetchAllData}
-                />
-              )}
+              {activeTab === 'clubs' &&
+                canAccessSuperAdminTab('clubs', effectivePermissions) && (
+                  <ClubsTab
+                    lang={lang}
+                    clubs={filteredClubs}
+                    isCreatePanelOpen={isCreatePanelOpen}
+                    canManageClubs={effectivePermissions.canManageClubs}
+                    onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
+                    onSelectClub={setSelectedClubId}
+                    onDeleteConfirm={setDeleteConfirm}
+                    onRestoreClub={(id) => handleRestore('club', id)}
+                    onFeedback={setMessage}
+                    onRefreshData={fetchAllData}
+                  />
+                )}
 
-              {activeTab === 'users' && (
-                <IndividualsTab
-                  lang={lang}
-                  standaloneUsers={standaloneUsers}
-                  isCreatePanelOpen={isCreatePanelOpen}
-                  onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                  onSelectProfileUser={setSelectedProfileUser}
-                  onDeleteConfirm={setDeleteConfirm}
-                  onRestoreUser={(id) => handleRestore('user', id)}
-                  onFeedback={setMessage}
-                  onRefreshData={fetchAllData}
-                />
-              )}
+              {activeTab === 'users' &&
+                canAccessSuperAdminTab('users', effectivePermissions) && (
+                  <IndividualsTab
+                    lang={lang}
+                    standaloneUsers={standaloneUsers}
+                    isCreatePanelOpen={isCreatePanelOpen}
+                    canManageUsers={effectivePermissions.canManageUsers}
+                    canManageSubscription={
+                      effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
+                    }
+                    onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
+                    onSelectProfileUser={setSelectedProfileUser}
+                    onDeleteConfirm={setDeleteConfirm}
+                    onRestoreUser={(id) => handleRestore('user', id)}
+                    onFeedback={setMessage}
+                    onRefreshData={fetchAllData}
+                  />
+                )}
 
-              {activeTab === 'ai' && (
-                <div
-                  className={`bg-white rounded-lg border border-neutral-200 flex flex-col items-center justify-center min-h-[45vh] text-center ${GLOBAL_SPACING.card}`}
-                >
-                  <div className="w-10 h-10 bg-black text-orange-500 rounded-lg flex items-center justify-center mb-3">
-                    <Cpu className="w-4 h-4" />
+              {activeTab === 'ai' &&
+                canAccessSuperAdminTab('ai', effectivePermissions) && (
+                  <div
+                    className={`bg-white rounded-lg border border-neutral-200 flex flex-col items-center justify-center min-h-[45vh] text-center ${GLOBAL_SPACING.card}`}
+                  >
+                    <div className="w-10 h-10 bg-black text-orange-500 rounded-lg flex items-center justify-center mb-3">
+                      <Cpu className="w-4 h-4" />
+                    </div>
+                    <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
+                      AI Command Center
+                    </h2>
+                    <p className="text-xs text-neutral-500 max-w-md mt-1.5">
+                      {tx(
+                        lang,
+                        'Klar til implementering. Herfra styres Down The Lines AI-modeller, risikotolerancer og globale prompts.',
+                        'Ready for implementation. Manage Down The Line AI models, risk tolerances, and global prompts from here.'
+                      )}
+                    </p>
                   </div>
-                  <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
-                    AI Command Center
-                  </h2>
-                  <p className="text-xs text-neutral-500 max-w-md mt-1.5">
-                    {tx(
-                      lang,
-                      'Klar til implementering. Herfra styres Down The Lines AI-modeller, risikotolerancer og globale prompts.',
-                      'Ready for implementation. Manage Down The Line AI models, risk tolerances, and global prompts from here.'
-                    )}
-                  </p>
-                </div>
-              )}
+                )}
 
-              {activeTab === 'api' && (
-                <div
-                  className={`bg-white rounded-lg border border-neutral-200 flex flex-col items-center justify-center min-h-[45vh] text-center ${GLOBAL_SPACING.card}`}
-                >
-                  <div className="w-10 h-10 bg-black text-orange-500 rounded-lg flex items-center justify-center mb-3">
-                    <Plug className="w-4 h-4" />
+              {activeTab === 'api' &&
+                canAccessSuperAdminTab('api', effectivePermissions) && (
+                  <div
+                    className={`bg-white rounded-lg border border-neutral-200 flex flex-col items-center justify-center min-h-[45vh] text-center ${GLOBAL_SPACING.card}`}
+                  >
+                    <div className="w-10 h-10 bg-black text-orange-500 rounded-lg flex items-center justify-center mb-3">
+                      <Plug className="w-4 h-4" />
+                    </div>
+                    <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
+                      Ecosystem Gateway
+                    </h2>
+                    <p className="text-xs text-neutral-500 max-w-md mt-1.5">
+                      {tx(
+                        lang,
+                        'Klar til implementering. Herfra styres Catapult, Next11, Veo og Wyscout integrationer pr. klub.',
+                        'Ready for implementation. Configure Catapult, Next11, Veo, and Wyscout integrations per club.'
+                      )}
+                    </p>
                   </div>
-                  <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
-                    Ecosystem Gateway
-                  </h2>
-                  <p className="text-xs text-neutral-500 max-w-md mt-1.5">
-                    {tx(
-                      lang,
-                      'Klar til implementering. Herfra styres Catapult, Next11, Veo og Wyscout integrationer pr. klub.',
-                      'Ready for implementation. Configure Catapult, Next11, Veo, and Wyscout integrations per club.'
-                    )}
-                  </p>
-                </div>
-              )}
+                )}
             </>
           )}
         </div>

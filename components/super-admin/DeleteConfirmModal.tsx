@@ -32,6 +32,7 @@ export default function DeleteConfirmModal({
   if (!deleteConfirm) return null;
 
   const isPermanent = deleteConfirm.mode === 'permanent';
+  const isPermanentClub = isPermanent && deleteConfirm.type === 'club';
   const requiredWord = tx(lang, 'SLET', 'DELETE');
   const isConfirmed =
     !isPermanent || confirmText.trim().toUpperCase() === requiredWord;
@@ -60,7 +61,19 @@ export default function DeleteConfirmModal({
                 : tx(lang, 'Bekræft Deaktivering', 'Confirm Deactivation')}
             </h3>
             <p className="text-xs text-neutral-500 mt-1 leading-relaxed">
-              {isPermanent ? (
+              {isPermanentClub ? (
+                <>
+                  {tx(lang, 'Du er ved at slette klubben ', 'You are about to permanently delete club ')}
+                  <span className="font-bold text-neutral-900">
+                    &quot;{deleteConfirm.name}&quot;
+                  </span>
+                  {tx(
+                    lang,
+                    ' samt alle tilknyttede hold og klub-brugere helt fra databasen. Denne handling kan ikke fortrydes.',
+                    ' along with all linked teams and club users from the database. This action cannot be undone.'
+                  )}
+                </>
+              ) : isPermanent ? (
                 <>
                   {tx(lang, 'Du er ved at slette ', 'You are about to permanently delete ')}
                   <span className="font-bold text-neutral-900">
@@ -102,6 +115,7 @@ export default function DeleteConfirmModal({
             </label>
             <input
               type="text"
+              autoComplete="off"
               value={confirmText}
               onChange={(e) => setConfirmText(e.target.value)}
               placeholder={requiredWord}

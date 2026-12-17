@@ -2,6 +2,7 @@
 import {
   UserRole,
   SubscriptionLevel,
+  DTLUser,
   DTLStaffPermissions,
   FULL_OWNER_PERMISSIONS,
 } from '@/lib/server/data';
@@ -597,4 +598,71 @@ export const uploadClubLogo = async (file: File): Promise<string> => {
   const storageRef = ref(storage, `clubs/logos/${Date.now()}_${file.name}`);
   const snapshot = await uploadBytes(storageRef, file);
   return getDownloadURL(snapshot.ref);
+};
+
+export const EMPTY_DTL_PERMISSIONS: DTLStaffPermissions = {
+  canManageClubs: false,
+  canManageUsers: false,
+  canViewFinances: false,
+  canManageGlobalLibrary: false,
+  canManageAICenter: false,
+  canManageAPIGateway: false,
+  canImpersonateUsers: false,
+  canManageDTLStaff: false,
+};
+
+/**
+ * Udregner de aktive rettigheder for den indloggede DTL-medarbejder.
+ * Hvis Ejeren simulerer en anden rolle via Developer Tools, bruges den simulerede rolles standard-rettigheder.
+ */
+export const getEffectiveDtlPermissions = (
+  currentUser: DTLUser | null | undefined
+): DTLStaffPermissions => {
+  if (!currentUser) return EMPTY_DTL_PERMISSIONS;
+
+  if (currentUser.role === UserRole.DTLOwner) {
+    return FULL_OWNER_PERMISSIONS;
+  }
+
+  const presetPerms =
+    dtlRolePresets[currentUser.role]?.permissions || EMPTY_DTL_PERMISSIONS;
+
+  // Gør det muligt for Ejeren at teste andre DTL-roller live via Developer Tools -> Roles
+  if (currentUser.isOwner) {
+    return presetPerms;
+  }
+
+  const custom = currentUser.customPermissions;
+  if (custom && Object.keys(custom).length > 0) {
+    return {
+      ...EMPTY_DTL_PERMISSIONS,
+      ...presetPerms,
+      ...custom,
+    };
+  }
+
+  return presetPerms;
+};
+
+/**
+ * Afgør om en medarbejder må se en bestemt fane i Super Admin.
+ */
+export const canAccessSuperAdminTab = (
+  tab: ActiveTab,
+  perms: DTLStaffPermissions
+): boolean => {
+  switch (tab) {
+    case 'dtl_staff':
+      return !!perms.canManageDTLStaff;
+    case 'clubs':
+      return !!(perms.canManageClubs || perms.canManageUsers || perms.canViewFinances);
+    case 'users':
+      return !!(perms.canManageUsers || perms.canViewFinances);
+    case 'ai':
+      return !!perms.canManageAICenter;
+    case 'api':
+      return !!perms.canManageAPIGateway;
+    default:
+      return false;
+  }
 };

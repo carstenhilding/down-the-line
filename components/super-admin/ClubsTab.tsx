@@ -2,7 +2,19 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Shield, Info, X, UserCheck, KeyRound, Eye, EyeOff } from 'lucide-react';
+import {
+  Shield,
+  Info,
+  X,
+  UserCheck,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Mail,
+  Sparkles,
+  Check,
+  Trash2,
+} from 'lucide-react';
 import {
   UserRole,
   SubscriptionLevel,
@@ -10,7 +22,13 @@ import {
   DTLClubContact,
 } from '@/lib/server/data';
 import { db } from '@/firebase/config';
-import { createAuthUserAsAdmin } from '@/firebase/auth';
+import {
+  createAuthUserAsAdmin,
+  inviteAuthUserAsAdmin,
+  generateStrongPassword,
+  validateStrongPassword,
+  PASSWORD_MIN_LENGTH,
+} from '@/firebase/auth';
 import { collection, addDoc, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
@@ -32,6 +50,7 @@ interface ClubsTabProps {
   lang: string;
   clubs: DTLClub[];
   isCreatePanelOpen: boolean;
+  canManageClubs: boolean;
   onCloseCreatePanel: () => void;
   onSelectClub: (clubId: string) => void;
   onDeleteConfirm: (target: NonNullable<DeleteConfirmState>) => void;
@@ -51,6 +70,7 @@ export default function ClubsTab({
   lang,
   clubs,
   isCreatePanelOpen,
+  canManageClubs,
   onCloseCreatePanel,
   onSelectClub,
   onDeleteConfirm,
@@ -63,11 +83,14 @@ export default function ClubsTab({
   const [newClub, setNewClub] = useState(EMPTY_CLUB_FORM);
   const [primaryContact, setPrimaryContact] = useState(EMPTY_PRIMARY_CONTACT);
   const [createAsClubAdmin, setCreateAsClubAdmin] = useState(true);
+  const [adminAuthMode, setAdminAuthMode] = useState<'invite' | 'manual'>('invite');
   const [adminPassword, setAdminPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const passwordCheck = validateStrongPassword(adminPassword);
 
   const handleLogoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -77,7 +100,14 @@ export default function ClubsTab({
     }
   };
 
+  const handleGenerateAdminPassword = () => {
+    setAdminPassword(generateStrongPassword(16));
+    setShowAdminPassword(true);
+  };
+
   const handleCreateClub = async () => {
+    if (!canManageClubs) return;
+
     if (!newClub.name.trim()) {
       onFeedback({
         type: 'error',
@@ -105,13 +135,13 @@ export default function ClubsTab({
 
     const shouldCreateAdminLogin = hasContactInput && createAsClubAdmin;
 
-    if (shouldCreateAdminLogin && adminPassword.trim().length < 6) {
+    if (shouldCreateAdminLogin && adminAuthMode === 'manual' && !passwordCheck.isValid) {
       onFeedback({
         type: 'error',
         text: tx(
           lang,
-          'Adgangskoden til Klub-Administratoren skal være mindst 6 tegn.',
-          'The Club Administrator password must be at least 6 characters.'
+          `Adgangskoden til Klub-Administratoren skal være mindst ${PASSWORD_MIN_LENGTH} tegn og indeholde store bogstaver, små bogstaver og tal.`,
+          `The Club Administrator password must be at least ${PASSWORD_MIN_LENGTH} characters and include uppercase, lowercase, and numbers.`
         ),
       });
       return;
@@ -124,12 +154,21 @@ export default function ClubsTab({
       const cleanContactEmail = primaryContact.email.trim().toLowerCase();
 
       // 1. Opret Firebase Auth login først (hvis valgt), så vi undgår klubber uden login ved fejl
-      let createdAuthUser: { uid: string; email: string } | null = null;
+      let createdAuthUid: string | null = null;
+      let inviteSent = false;
+
       if (shouldCreateAdminLogin) {
-        createdAuthUser = await createAuthUserAsAdmin(
-          cleanContactEmail,
-          adminPassword.trim()
-        );
+        if (adminAuthMode === 'invite') {
+          const inviteResult = await inviteAuthUserAsAdmin(cleanContactEmail);
+          createdAuthUid = inviteResult.uid;
+          inviteSent = inviteResult.inviteSent;
+        } else {
+          const manualResult = await createAuthUserAsAdmin(
+            cleanContactEmail,
+            adminPassword.trim()
+          );
+          createdAuthUid = manualResult.uid;
+        }
       }
 
       // 2. Upload evt. klublogo
@@ -176,9 +215,9 @@ export default function ClubsTab({
 
       // 4. Opret Klub-Admin brugerprofil i Firestore koblet til Firebase Auth UID
       let adminCreated = false;
-      if (shouldCreateAdminLogin && createdAuthUser) {
-        await setDoc(doc(db, 'users', createdAuthUser.uid), {
-          authUid: createdAuthUser.uid,
+      if (shouldCreateAdminLogin && createdAuthUid) {
+        await setDoc(doc(db, 'users', createdAuthUid), {
+          authUid: createdAuthUid,
           name: primaryContact.name.trim(),
           fullName: primaryContact.name.trim(),
           email: cleanContactEmail,
@@ -201,24 +240,39 @@ export default function ClubsTab({
         adminCreated = true;
       }
 
-      onFeedback({
-        type: 'success',
-        text: adminCreated
-          ? tx(
+      const successText = adminCreated
+        ? adminAuthMode === 'invite'
+          ? inviteSent
+            ? tx(
+                lang,
+                `Klubben "${newClub.name}" blev oprettet, og mail til valg af adgangskode er sendt til Klub-Admin (${cleanContactEmail}).`,
+                `Club "${newClub.name}" was created, and a password setup email was sent to Club Admin (${cleanContactEmail}).`
+              )
+            : tx(
+                lang,
+                `Klubben "${newClub.name}" og Klub-Admin (${cleanContactEmail}) blev oprettet, men invitationsmailen kunne ikke sendes automatisk.`,
+                `Club "${newClub.name}" and Club Admin (${cleanContactEmail}) were created, but the invite email could not be sent automatically.`
+              )
+          : tx(
               lang,
               `Klubben "${newClub.name}" og login for Klub-Admin (${cleanContactEmail}) blev oprettet.`,
               `Club "${newClub.name}" and login for Club Admin (${cleanContactEmail}) were created.`
             )
-          : tx(
-              lang,
-              `Klubben "${newClub.name}" blev oprettet med ID: ${docRef.id}`,
-              `Club "${newClub.name}" was created with ID: ${docRef.id}`
-            ),
+        : tx(
+            lang,
+            `Klubben "${newClub.name}" blev oprettet med ID: ${docRef.id}`,
+            `Club "${newClub.name}" was created with ID: ${docRef.id}`
+          );
+
+      onFeedback({
+        type: 'success',
+        text: successText,
       });
 
       setNewClub(EMPTY_CLUB_FORM);
       setPrimaryContact(EMPTY_PRIMARY_CONTACT);
       setCreateAsClubAdmin(true);
+      setAdminAuthMode('invite');
       setAdminPassword('');
       setShowAdminPassword(false);
       setLogoFile(null);
@@ -248,8 +302,8 @@ export default function ClubsTab({
       } else if (error?.code === 'auth/weak-password') {
         errorText = tx(
           lang,
-          'Adgangskoden er for svag. Brug mindst 6 tegn.',
-          'The password is too weak. Use at least 6 characters.'
+          `Adgangskoden er for svag. Brug mindst ${PASSWORD_MIN_LENGTH} tegn.`,
+          `The password is too weak. Use at least ${PASSWORD_MIN_LENGTH} characters.`
         );
       }
 
@@ -264,7 +318,7 @@ export default function ClubsTab({
 
   return (
     <div className={GLOBAL_SPACING.stack}>
-      {isCreatePanelOpen && (
+      {isCreatePanelOpen && canManageClubs && (
         <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
           <div
             className={`border-b border-neutral-200 bg-neutral-50 flex items-center justify-between ${GLOBAL_SPACING.card}`}
@@ -419,6 +473,8 @@ export default function ClubsTab({
                   <label className={UI_CLASSES.label}>{tx(lang, 'Navn', 'Full Name')}</label>
                   <input
                     type="text"
+                    name="dtl-new-club-contact-name"
+                    autoComplete="off"
                     className={UI_CLASSES.input}
                     placeholder={tx(lang, 'F.eks. Søren Hansen', 'e.g. Alex Smith')}
                     value={primaryContact.name}
@@ -445,6 +501,8 @@ export default function ClubsTab({
                   <label className={UI_CLASSES.label}>{tx(lang, 'Email', 'Email')}</label>
                   <input
                     type="email"
+                    name="dtl-new-club-contact-email"
+                    autoComplete="off"
                     className={UI_CLASSES.input}
                     placeholder="kontakt@klub.dk"
                     value={primaryContact.email}
@@ -484,45 +542,128 @@ export default function ClubsTab({
               </label>
 
               {createAsClubAdmin && (
-                <div className="pt-2 border-t border-neutral-200 grid grid-cols-1 sm:grid-cols-2 items-end gap-3">
-                  <div>
-                    <label className={UI_CLASSES.label}>
+                <div className="pt-2.5 border-t border-neutral-200 bg-white border rounded-md p-2.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={UI_CLASSES.label}>
+                      {tx(lang, 'Login & Adgangskode til Klub-Admin', 'Club Admin Login & Password')}
+                    </span>
+                    <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                      {adminAuthMode === 'invite'
+                        ? tx(lang, 'Online-standard', 'Online standard')
+                        : tx(lang, `Min. ${PASSWORD_MIN_LENGTH} tegn`, `Min. ${PASSWORD_MIN_LENGTH} chars`)}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-neutral-200/70 p-0.5 rounded-md max-w-md">
+                    <button
+                      type="button"
+                      onClick={() => setAdminAuthMode('invite')}
+                      className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                        adminAuthMode === 'invite'
+                          ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      <Mail className="w-3 h-3 shrink-0" />
+                      <span>{tx(lang, 'Send invitationsmail', 'Send invite email')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdminAuthMode('manual')}
+                      className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                        adminAuthMode === 'manual'
+                          ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      <KeyRound className="w-3 h-3 shrink-0" />
+                      <span>{tx(lang, 'Sæt kode manuelt (Test)', 'Manual password (Test)')}</span>
+                    </button>
+                  </div>
+
+                  {adminAuthMode === 'invite' ? (
+                    <p className="text-[11px] text-neutral-600 leading-relaxed">
                       {tx(
                         lang,
-                        'Midlertidig Adgangskode til Login (min. 6 tegn)',
-                        'Temporary Login Password (min. 6 chars)'
+                        'Anbefalet til rigtige klubber: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og Klub-Administratoren modtager en mail til selv at vælge sin adgangskode.',
+                        'Recommended for real clubs: The account is created with a random background secret, and the Club Administrator receives an email to set their own password.'
                       )}
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type={showAdminPassword ? 'text' : 'password'}
-                        className={`${UI_CLASSES.input} pl-8 pr-8`}
-                        placeholder={tx(lang, 'F.eks. Test1234', 'e.g. Test1234')}
-                        value={adminPassword}
-                        onChange={(e) => setAdminPassword(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowAdminPassword((prev) => !prev)}
-                        aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
-                      >
-                        {showAdminPassword ? (
-                          <EyeOff className="w-3.5 h-3.5" />
-                        ) : (
-                          <Eye className="w-3.5 h-3.5" />
-                        )}
-                      </button>
+                    </p>
+                  ) : (
+                    <div className="space-y-2 max-w-md">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[9px] font-bold uppercase tracking-tight text-neutral-500">
+                          {tx(lang, 'Stærk Adgangskode *', 'Strong Password *')}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleGenerateAdminPassword}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black hover:bg-neutral-800 text-white text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                        >
+                          <Sparkles className="w-2.5 h-2.5 text-orange-500" />
+                          {tx(lang, 'Generer stærk kode', 'Generate strong')}
+                        </button>
+                      </div>
+
+                      <div className="relative">
+                        <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type={showAdminPassword ? 'text' : 'password'}
+                          name="dtl-new-club-admin-password"
+                          autoComplete="new-password"
+                          className={`${UI_CLASSES.input} pl-8 pr-8 font-mono`}
+                          placeholder={tx(lang, 'Min. 12 tegn (A-z + 0-9)', 'Min. 12 chars (A-z + 0-9)')}
+                          value={adminPassword}
+                          onChange={(e) => setAdminPassword(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAdminPassword((prev) => !prev)}
+                          aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                        >
+                          {showAdminPassword ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          {
+                            ok: passwordCheck.hasMinLength,
+                            label: tx(lang, `${PASSWORD_MIN_LENGTH}+ tegn`, `${PASSWORD_MIN_LENGTH}+ chars`),
+                          },
+                          {
+                            ok: passwordCheck.hasUppercase,
+                            label: tx(lang, 'Stort bogstav', 'Uppercase'),
+                          },
+                          {
+                            ok: passwordCheck.hasLowercase,
+                            label: tx(lang, 'Lille bogstav', 'Lowercase'),
+                          },
+                          {
+                            ok: passwordCheck.hasNumber,
+                            label: tx(lang, 'Tal', 'Number'),
+                          },
+                        ].map((req) => (
+                          <span
+                            key={req.label}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-tight border ${
+                              req.ok
+                                ? 'bg-neutral-900 border-neutral-900 text-orange-400'
+                                : 'bg-white border-neutral-200 text-neutral-400'
+                            }`}
+                          >
+                            {req.ok && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                            {req.label}
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                  <p className="text-[11px] text-neutral-500">
-                    {tx(
-                      lang,
-                      'Opretter en rigtig Firebase Auth-konto, så Klub-Administratoren straks kan logge ind på /login.',
-                      'Creates a real Firebase Auth account so the Club Administrator can log in immediately.'
-                    )}
-                  </p>
+                  )}
                 </div>
               )}
             </div>
@@ -600,11 +741,13 @@ export default function ClubsTab({
                 >
                   Status
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Handling', 'Action')}
-                </th>
+                {canManageClubs && (
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Handling', 'Action')}
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-neutral-100">
@@ -686,41 +829,68 @@ export default function ClubsTab({
                           : tx(lang, 'Inaktiv', 'Inactive')}
                       </span>
                     </td>
-                    <td
-                      className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-right`}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {club.isActive !== false ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDeleteConfirm({
-                              type: 'club',
-                              id: club.id,
-                              name: club.name,
-                            })
-                          }
-                          className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Deaktiver', 'Deactivate')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onRestoreClub(club.id)}
-                          className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Gendan', 'Restore')}
-                        </button>
-                      )}
-                    </td>
+                    {canManageClubs && (
+                      <td
+                        className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-right`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-2">
+                          {club.isActive !== false ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onDeleteConfirm({
+                                  type: 'club',
+                                  id: club.id,
+                                  name: club.name,
+                                  mode: 'soft',
+                                })
+                              }
+                              className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
+                            >
+                              {tx(lang, 'Deaktiver', 'Deactivate')}
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onRestoreClub(club.id)}
+                                className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
+                              >
+                                {tx(lang, 'Gendan', 'Restore')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDeleteConfirm({
+                                    type: 'club',
+                                    id: club.id,
+                                    name: club.name,
+                                    mode: 'permanent',
+                                  })
+                                }
+                                title={tx(lang, 'Slet klub permanent', 'Delete club permanently')}
+                                aria-label={tx(
+                                  lang,
+                                  'Slet klub permanent',
+                                  'Delete club permanently'
+                                )}
+                                className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 );
               })}
               {clubs.length === 0 && (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={canManageClubs ? 6 : 5}
                     className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
                   >
                     {tx(lang, 'Ingen klubber fundet.', 'No clubs found.')}

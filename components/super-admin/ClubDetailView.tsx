@@ -19,16 +19,25 @@ import {
   KeyRound,
   Eye,
   EyeOff,
+  Sparkles,
+  Check,
 } from 'lucide-react';
 import {
   UserRole,
+  SubscriptionLevel,
   DTLClub,
   DTLClubContact,
   DTLTeam,
   DTLUser,
 } from '@/lib/server/data';
 import { db } from '@/firebase/config';
-import { createAuthUserAsAdmin } from '@/firebase/auth';
+import {
+  createAuthUserAsAdmin,
+  inviteAuthUserAsAdmin,
+  generateStrongPassword,
+  validateStrongPassword,
+  PASSWORD_MIN_LENGTH,
+} from '@/firebase/auth';
 import {
   collection,
   addDoc,
@@ -43,6 +52,7 @@ import {
   UI_CLASSES,
   EMPTY_TEAM_FORM,
   EMPTY_USER_FORM,
+  subscriptionLevels,
   ageGroupsList,
   clubUserRoles,
   countriesList,
@@ -60,6 +70,9 @@ interface ClubDetailViewProps {
   teams: DTLTeam[];
   clubUsers: DTLUser[];
   lang: string;
+  canManageClubs: boolean;
+  canManageUsers: boolean;
+  canManageSubscription: boolean;
   onBack: () => void;
   onSelectProfileUser: (user: DTLUser) => void;
   onDeleteConfirm: (target: NonNullable<DeleteConfirmState>) => void;
@@ -124,6 +137,9 @@ export default function ClubDetailView({
   teams,
   clubUsers,
   lang,
+  canManageClubs,
+  canManageUsers,
+  canManageSubscription,
   onBack,
   onSelectProfileUser,
   onDeleteConfirm,
@@ -133,10 +149,74 @@ export default function ClubDetailView({
 }: ClubDetailViewProps) {
   const isEn = lang === 'en';
 
+  // Abonnements-skift på klubben (opdaterer både klub + alle tilknyttede brugere)
+  const [selectedSubscription, setSelectedSubscription] = useState<SubscriptionLevel>(
+    club.subscriptionLevel
+  );
+  const [isUpdatingSubscription, setIsUpdatingSubscription] = useState(false);
+
+  useEffect(() => {
+    setSelectedSubscription(club.subscriptionLevel);
+  }, [club.subscriptionLevel]);
+
+  const handleUpdateClubSubscription = async () => {
+    if (
+      !canManageSubscription ||
+      selectedSubscription === club.subscriptionLevel ||
+      isUpdatingSubscription
+    ) {
+      return;
+    }
+
+    setIsUpdatingSubscription(true);
+    onFeedback(null);
+
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'clubs', club.id), {
+        subscriptionLevel: selectedSubscription,
+        updatedAt: serverTimestamp(),
+      });
+
+      clubUsers.forEach((u) => {
+        batch.update(doc(db, 'users', u.id), {
+          subscriptionLevel: selectedSubscription,
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      await batch.commit();
+
+      onFeedback({
+        type: 'success',
+        text: tx(
+          lang,
+          `Abonnementet for ${club.name} blev ændret til ${selectedSubscription} (${clubUsers.length} tilknyttede brugere opdateret).`,
+          `Subscription for ${club.name} was updated to ${selectedSubscription} (${clubUsers.length} linked users updated).`
+        ),
+      });
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error updating club subscription:', error);
+      setSelectedSubscription(club.subscriptionLevel);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke opdatere klubbens abonnement. Prøv igen.',
+          'Could not update club subscription. Please try again.'
+        ),
+      });
+    } finally {
+      setIsUpdatingSubscription(false);
+    }
+  };
+
   // Kontaktpersoner på klubben
   const [contacts, setContacts] = useState<DTLClubContact[]>(() => club.contacts || []);
   const [isAddContactOpen, setIsAddContactOpen] = useState(false);
   const [newContact, setNewContact] = useState(EMPTY_CONTACT_FORM);
+  const [contactAuthMode, setContactAuthMode] = useState<'invite' | 'manual'>('invite');
   const [contactAdminPassword, setContactAdminPassword] = useState('');
   const [showContactAdminPassword, setShowContactAdminPassword] = useState(false);
 
@@ -164,12 +244,39 @@ export default function ClubDetailView({
 
   // Klub-bruger states
   const [newUser, setNewUser] = useState(EMPTY_USER_FORM);
+  const [userAuthMode, setUserAuthMode] = useState<'invite' | 'manual'>('invite');
   const [userPassword, setUserPassword] = useState('');
   const [showUserPassword, setShowUserPassword] = useState(false);
   const [userPhotoFile, setUserPhotoFile] = useState<File | null>(null);
   const [userPhotoPreview, setUserPhotoPreview] = useState<string | null>(null);
   const [showAddressFields, setShowAddressFields] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Luk redigeringspaneler automatisk hvis rettigheder ændres (f.eks. i Developer Tools)
+  useEffect(() => {
+    if (!canManageClubs && isAddContactOpen) {
+      setIsAddContactOpen(false);
+    }
+  }, [canManageClubs, isAddContactOpen]);
+
+  useEffect(() => {
+    if (!canManageUsers && isQuickTeamOpen) {
+      setIsQuickTeamOpen(false);
+    }
+  }, [canManageUsers, isQuickTeamOpen]);
+
+  const contactPasswordCheck = validateStrongPassword(contactAdminPassword);
+  const userPasswordCheck = validateStrongPassword(userPassword);
+
+  const handleGenerateContactPassword = () => {
+    setContactAdminPassword(generateStrongPassword(16));
+    setShowContactAdminPassword(true);
+  };
+
+  const handleGenerateUserPassword = () => {
+    setUserPassword(generateStrongPassword(16));
+    setShowUserPassword(true);
+  };
 
   const getAuthErrorText = (error: any, fallbackDa: string, fallbackEn: string) => {
     if (error?.code === 'auth/email-already-in-use') {
@@ -185,8 +292,8 @@ export default function ClubDetailView({
     if (error?.code === 'auth/weak-password') {
       return tx(
         lang,
-        'Adgangskoden er for svag. Brug mindst 6 tegn.',
-        'The password is too weak. Use at least 6 characters.'
+        `Adgangskoden er for svag. Brug mindst ${PASSWORD_MIN_LENGTH} tegn.`,
+        `The password is too weak. Use at least ${PASSWORD_MIN_LENGTH} characters.`
       );
     }
     return tx(lang, fallbackDa, fallbackEn);
@@ -194,6 +301,8 @@ export default function ClubDetailView({
 
   // --- KONTAKTPERSONER HANDLERS ---
   const handleAddContact = async () => {
+    if (!canManageClubs) return;
+
     if (!newContact.name.trim() || !newContact.email.trim()) {
       onFeedback({
         type: 'error',
@@ -206,13 +315,17 @@ export default function ClubDetailView({
       return;
     }
 
-    if (newContact.alsoCreateAdmin && contactAdminPassword.trim().length < 6) {
+    if (
+      newContact.alsoCreateAdmin &&
+      contactAuthMode === 'manual' &&
+      !contactPasswordCheck.isValid
+    ) {
       onFeedback({
         type: 'error',
         text: tx(
           lang,
-          'Adgangskoden til Klub-Administratoren skal være mindst 6 tegn.',
-          'The Club Administrator password must be at least 6 characters.'
+          `Adgangskoden til Klub-Administratoren skal være mindst ${PASSWORD_MIN_LENGTH} tegn og indeholde store bogstaver, små bogstaver og tal.`,
+          `The Club Administrator password must be at least ${PASSWORD_MIN_LENGTH} characters and include uppercase, lowercase, and numbers.`
         ),
       });
       return;
@@ -225,12 +338,21 @@ export default function ClubDetailView({
       const cleanEmail = newContact.email.trim().toLowerCase();
 
       // 1. Opret Firebase Auth login først hvis kontaktpersonen også skal være Klub-Admin
-      let createdAuthUser: { uid: string; email: string } | null = null;
+      let createdAuthUid: string | null = null;
+      let inviteSent = false;
+
       if (newContact.alsoCreateAdmin) {
-        createdAuthUser = await createAuthUserAsAdmin(
-          cleanEmail,
-          contactAdminPassword.trim()
-        );
+        if (contactAuthMode === 'invite') {
+          const inviteResult = await inviteAuthUserAsAdmin(cleanEmail);
+          createdAuthUid = inviteResult.uid;
+          inviteSent = inviteResult.inviteSent;
+        } else {
+          const manualResult = await createAuthUserAsAdmin(
+            cleanEmail,
+            contactAdminPassword.trim()
+          );
+          createdAuthUid = manualResult.uid;
+        }
       }
 
       const makePrimary = contacts.length === 0 || newContact.isPrimary;
@@ -253,9 +375,9 @@ export default function ClubDetailView({
       await updateDoc(doc(db, 'clubs', club.id), { contacts: updatedContacts });
       setContacts(updatedContacts);
 
-      if (newContact.alsoCreateAdmin && createdAuthUser) {
-        await setDoc(doc(db, 'users', createdAuthUser.uid), {
-          authUid: createdAuthUser.uid,
+      if (newContact.alsoCreateAdmin && createdAuthUid) {
+        await setDoc(doc(db, 'users', createdAuthUid), {
+          authUid: createdAuthUid,
           name: entry.name,
           fullName: entry.name,
           email: cleanEmail,
@@ -275,22 +397,37 @@ export default function ClubDetailView({
         });
       }
 
-      onFeedback({
-        type: 'success',
-        text: newContact.alsoCreateAdmin
-          ? tx(
+      const successText = newContact.alsoCreateAdmin
+        ? contactAuthMode === 'invite'
+          ? inviteSent
+            ? tx(
+                lang,
+                `Kontaktperson "${entry.name}" blev tilføjet som Klub-Admin, og mail til valg af adgangskode er sendt til ${cleanEmail}.`,
+                `Contact "${entry.name}" was added as Club Admin, and a password setup email was sent to ${cleanEmail}.`
+              )
+            : tx(
+                lang,
+                `Kontaktperson "${entry.name}" blev tilføjet som Klub-Admin (${cleanEmail}), men invitationsmailen kunne ikke sendes automatisk.`,
+                `Contact "${entry.name}" was added as Club Admin (${cleanEmail}), but the invite email could not be sent automatically.`
+              )
+          : tx(
               lang,
               `Kontaktperson "${entry.name}" blev tilføjet og oprettet som Klub-Admin med login (${cleanEmail}).`,
               `Contact "${entry.name}" was added and created as Club Admin with login (${cleanEmail}).`
             )
-          : tx(
-              lang,
-              `Kontaktperson "${entry.name}" blev tilføjet til ${club.name}.`,
-              `Contact "${entry.name}" was added to ${club.name}.`
-            ),
+        : tx(
+            lang,
+            `Kontaktperson "${entry.name}" blev tilføjet til ${club.name}.`,
+            `Contact "${entry.name}" was added to ${club.name}.`
+          );
+
+      onFeedback({
+        type: 'success',
+        text: successText,
       });
 
       setNewContact(EMPTY_CONTACT_FORM);
+      setContactAuthMode('invite');
       setContactAdminPassword('');
       setShowContactAdminPassword(false);
       setIsAddContactOpen(false);
@@ -311,6 +448,8 @@ export default function ClubDetailView({
   };
 
   const handleSetPrimaryContact = async (contactId: string) => {
+    if (!canManageClubs) return;
+
     const updatedContacts = contacts.map((c) => ({
       ...c,
       isPrimary: c.id === contactId,
@@ -335,6 +474,8 @@ export default function ClubDetailView({
   };
 
   const handleRemoveContact = async (contactId: string) => {
+    if (!canManageClubs) return;
+
     const remaining = contacts.filter((c) => c.id !== contactId);
     if (remaining.length > 0 && !remaining.some((c) => c.isPrimary)) {
       remaining[0] = { ...remaining[0], isPrimary: true };
@@ -375,6 +516,8 @@ export default function ClubDetailView({
   };
 
   const handleMoveTeam = async (index: number, direction: 'up' | 'down') => {
+    if (!canManageUsers) return;
+
     const targetIndex = direction === 'up' ? index - 1 : index + 1;
     if (targetIndex < 0 || targetIndex >= orderedTeams.length || isReordering) return;
 
@@ -414,6 +557,8 @@ export default function ClubDetailView({
   };
 
   const handleQuickCreateTeams = async () => {
+    if (!canManageUsers) return;
+
     if (quickAgeGroups.length === 0) {
       onFeedback({
         type: 'error',
@@ -515,6 +660,8 @@ export default function ClubDetailView({
   };
 
   const handleCreateTeam = async () => {
+    if (!canManageUsers) return;
+
     if (!newTeam.name.trim()) {
       onFeedback({
         type: 'error',
@@ -565,6 +712,8 @@ export default function ClubDetailView({
   };
 
   const handleCreateClubUser = async () => {
+    if (!canManageUsers) return;
+
     if (!newUser.name.trim() || !newUser.email.trim()) {
       onFeedback({
         type: 'error',
@@ -573,13 +722,13 @@ export default function ClubDetailView({
       return;
     }
 
-    if (userPassword.trim().length < 6) {
+    if (userAuthMode === 'manual' && !userPasswordCheck.isValid) {
       onFeedback({
         type: 'error',
         text: tx(
           lang,
-          'Adgangskoden skal være mindst 6 tegn.',
-          'Password must be at least 6 characters.'
+          `Adgangskoden skal være mindst ${PASSWORD_MIN_LENGTH} tegn og indeholde store bogstaver, små bogstaver og tal.`,
+          `Password must be at least ${PASSWORD_MIN_LENGTH} characters and include uppercase, lowercase, and numbers.`
         ),
       });
       return;
@@ -591,11 +740,18 @@ export default function ClubDetailView({
     try {
       const cleanEmail = newUser.email.trim().toLowerCase();
 
-      // 1. Opret rigtigt Firebase Auth login (uden at logge Super Admin ud)
-      const createdAuthUser = await createAuthUserAsAdmin(
-        cleanEmail,
-        userPassword.trim()
-      );
+      // 1. Opret rigtigt Firebase Auth login (invitation eller stærk manuel kode) uden at logge Super Admin ud
+      let createdUid = '';
+      let inviteSent = false;
+
+      if (userAuthMode === 'invite') {
+        const inviteResult = await inviteAuthUserAsAdmin(cleanEmail);
+        createdUid = inviteResult.uid;
+        inviteSent = inviteResult.inviteSent;
+      } else {
+        const manualResult = await createAuthUserAsAdmin(cleanEmail, userPassword.trim());
+        createdUid = manualResult.uid;
+      }
 
       // 2. Upload evt. profilbillede
       let uploadedPhotoUrl = '';
@@ -604,8 +760,8 @@ export default function ClubDetailView({
       }
 
       // 3. Gem brugerprofilen i Firestore under samme UID
-      await setDoc(doc(db, 'users', createdAuthUser.uid), {
-        authUid: createdAuthUser.uid,
+      await setDoc(doc(db, 'users', createdUid), {
+        authUid: createdUid,
         name: newUser.name.trim(),
         fullName: newUser.name.trim(),
         email: cleanEmail,
@@ -628,15 +784,32 @@ export default function ClubDetailView({
         createdAt: serverTimestamp(),
       });
 
+      const successText =
+        userAuthMode === 'invite'
+          ? inviteSent
+            ? tx(
+                lang,
+                `Brugeren "${newUser.name}" blev oprettet, og mail til valg af adgangskode er sendt til ${cleanEmail}.`,
+                `User "${newUser.name}" was created, and a password setup email was sent to ${cleanEmail}.`
+              )
+            : tx(
+                lang,
+                `Brugeren "${newUser.name}" blev oprettet (${cleanEmail}), men invitationsmailen kunne ikke sendes automatisk.`,
+                `User "${newUser.name}" was created (${cleanEmail}), but the invite email could not be sent automatically.`
+              )
+          : tx(
+              lang,
+              `Brugeren "${newUser.name}" blev oprettet med login (${cleanEmail}).`,
+              `User "${newUser.name}" was created with login (${cleanEmail}).`
+            );
+
       onFeedback({
         type: 'success',
-        text: tx(
-          lang,
-          `Brugeren "${newUser.name}" blev oprettet med login (${cleanEmail}).`,
-          `User "${newUser.name}" was created with login (${cleanEmail}).`
-        ),
+        text: successText,
       });
+
       setNewUser(EMPTY_USER_FORM);
+      setUserAuthMode('invite');
       setUserPassword('');
       setShowUserPassword(false);
       setUserPhotoFile(null);
@@ -670,6 +843,41 @@ export default function ClubDetailView({
       </div>
     );
   };
+
+  const renderPasswordRequirements = (check: ReturnType<typeof validateStrongPassword>) => (
+    <div className="flex flex-wrap gap-1.5">
+      {[
+        {
+          ok: check.hasMinLength,
+          label: tx(lang, `${PASSWORD_MIN_LENGTH}+ tegn`, `${PASSWORD_MIN_LENGTH}+ chars`),
+        },
+        {
+          ok: check.hasUppercase,
+          label: tx(lang, 'Stort bogstav', 'Uppercase'),
+        },
+        {
+          ok: check.hasLowercase,
+          label: tx(lang, 'Lille bogstav', 'Lowercase'),
+        },
+        {
+          ok: check.hasNumber,
+          label: tx(lang, 'Tal', 'Number'),
+        },
+      ].map((req) => (
+        <span
+          key={req.label}
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-tight border ${
+            req.ok
+              ? 'bg-neutral-900 border-neutral-900 text-orange-400'
+              : 'bg-white border-neutral-200 text-neutral-400'
+          }`}
+        >
+          {req.ok && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+          {req.label}
+        </span>
+      ))}
+    </div>
+  );
 
   const orderedQuickPreview = ageGroupsList
     .filter((g) => quickAgeGroups.includes(g))
@@ -716,9 +924,45 @@ export default function ClubDetailView({
             </p>
           </div>
         </div>
-        <span className="px-2.5 py-1 text-[9px] font-black uppercase tracking-wider rounded bg-neutral-900 text-orange-500 border border-orange-500/30">
-          {club.subscriptionLevel}
-        </span>
+
+        {canManageSubscription ? (
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-start sm:justify-end">
+            <div className="flex items-center gap-2">
+              <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                {tx(lang, 'Abonnement:', 'Subscription:')}
+              </span>
+              <select
+                value={selectedSubscription}
+                onChange={(e) => setSelectedSubscription(e.target.value as SubscriptionLevel)}
+                disabled={isUpdatingSubscription}
+                aria-label={tx(lang, 'Vælg abonnement', 'Select subscription')}
+                className="px-2.5 py-1 text-[10px] font-black uppercase tracking-wider rounded bg-neutral-900 text-orange-500 border border-orange-500/30 focus:outline-none focus:border-orange-500 cursor-pointer disabled:opacity-50"
+              >
+                {subscriptionLevels.map((level) => (
+                  <option key={level} value={level} className="bg-neutral-900 text-white">
+                    {level}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {selectedSubscription !== club.subscriptionLevel && (
+              <button
+                type="button"
+                onClick={handleUpdateClubSubscription}
+                disabled={isUpdatingSubscription}
+                className="px-3 py-1 rounded bg-orange-500 hover:bg-orange-600 text-white text-[10px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {isUpdatingSubscription
+                  ? tx(lang, 'Gemmer...', 'Saving...')
+                  : tx(lang, 'Gem skift', 'Save change')}
+              </button>
+            )}
+          </div>
+        ) : (
+          <span className="px-2.5 py-1 text-[9px] font-black uppercase tracking-wider rounded bg-neutral-900 text-orange-500 border border-orange-500/30">
+            {club.subscriptionLevel}
+          </span>
+        )}
       </div>
 
       {/* KLUBBENS KONTAKTPERSONER */}
@@ -734,26 +978,28 @@ export default function ClubDetailView({
               {tx(lang, 'Kontaktpersoner', 'Contact Persons')} ({sortedContacts.length})
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsAddContactOpen((prev) => !prev)}
-            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-200 bg-white hover:border-orange-500 hover:text-orange-600 text-[10px] font-black uppercase tracking-wider text-neutral-900 transition-colors cursor-pointer"
-          >
-            {isAddContactOpen ? (
-              <X className="w-3.5 h-3.5 text-orange-500" />
-            ) : (
-              <Plus className="w-3.5 h-3.5 text-orange-500" strokeWidth={3} />
-            )}
-            <span>
-              {isAddContactOpen
-                ? tx(lang, 'Luk', 'Close')
-                : tx(lang, 'Tilføj kontaktperson', 'Add Contact Person')}
-            </span>
-          </button>
+          {canManageClubs && (
+            <button
+              type="button"
+              onClick={() => setIsAddContactOpen((prev) => !prev)}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-200 bg-white hover:border-orange-500 hover:text-orange-600 text-[10px] font-black uppercase tracking-wider text-neutral-900 transition-colors cursor-pointer"
+            >
+              {isAddContactOpen ? (
+                <X className="w-3.5 h-3.5 text-orange-500" />
+              ) : (
+                <Plus className="w-3.5 h-3.5 text-orange-500" strokeWidth={3} />
+              )}
+              <span>
+                {isAddContactOpen
+                  ? tx(lang, 'Luk', 'Close')
+                  : tx(lang, 'Tilføj kontaktperson', 'Add Contact Person')}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* TILFØJ KONTAKTPERSON FORMULAR */}
-        {isAddContactOpen && (
+        {isAddContactOpen && canManageClubs && (
           <div
             className={`border-b border-neutral-200 bg-neutral-50 space-y-3 ${GLOBAL_SPACING.card}`}
           >
@@ -762,6 +1008,8 @@ export default function ClubDetailView({
                 <label className={UI_CLASSES.label}>{tx(lang, 'Navn *', 'Name *')}</label>
                 <input
                   type="text"
+                  name="dtl-club-contact-name"
+                  autoComplete="off"
                   className={UI_CLASSES.input}
                   placeholder={tx(lang, 'Fulde navn', 'Full name')}
                   value={newContact.name}
@@ -784,6 +1032,8 @@ export default function ClubDetailView({
                 <label className={UI_CLASSES.label}>{tx(lang, 'Email *', 'Email *')}</label>
                 <input
                   type="email"
+                  name="dtl-club-contact-email"
+                  autoComplete="off"
                   className={UI_CLASSES.input}
                   placeholder="kontakt@klub.dk"
                   value={newContact.email}
@@ -803,47 +1053,105 @@ export default function ClubDetailView({
             </div>
 
             {newContact.alsoCreateAdmin && (
-              <div
-                className={`pt-2 border-t border-neutral-200 grid grid-cols-1 sm:grid-cols-2 items-end ${GLOBAL_SPACING.grid}`}
-              >
-                <div>
-                  <label className={UI_CLASSES.label}>
+              <div className="bg-white border border-neutral-200 rounded-md p-2.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className={UI_CLASSES.label}>
+                    {tx(lang, 'Login & Adgangskode til Klub-Admin', 'Club Admin Login & Password')}
+                  </span>
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                    {contactAuthMode === 'invite'
+                      ? tx(lang, 'Online-standard', 'Online standard')
+                      : tx(
+                          lang,
+                          `Min. ${PASSWORD_MIN_LENGTH} tegn`,
+                          `Min. ${PASSWORD_MIN_LENGTH} chars`
+                        )}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-neutral-200/70 p-0.5 rounded-md max-w-md">
+                  <button
+                    type="button"
+                    onClick={() => setContactAuthMode('invite')}
+                    className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                      contactAuthMode === 'invite'
+                        ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                        : 'text-neutral-600 hover:text-neutral-900'
+                    }`}
+                  >
+                    <Mail className="w-3 h-3 shrink-0" />
+                    <span>{tx(lang, 'Send invitationsmail', 'Send invite email')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setContactAuthMode('manual')}
+                    className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                      contactAuthMode === 'manual'
+                        ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                        : 'text-neutral-600 hover:text-neutral-900'
+                    }`}
+                  >
+                    <KeyRound className="w-3 h-3 shrink-0" />
+                    <span>{tx(lang, 'Sæt kode manuelt (Test)', 'Manual password (Test)')}</span>
+                  </button>
+                </div>
+
+                {contactAuthMode === 'invite' ? (
+                  <p className="text-[11px] text-neutral-600 leading-relaxed">
                     {tx(
                       lang,
-                      'Adgangskode til Login * (min. 6 tegn)',
-                      'Login Password * (min. 6 chars)'
+                      'Anbefalet til rigtige klubber: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og personen modtager en mail til selv at vælge sin adgangskode.',
+                      'Recommended for real clubs: The account is created with a random background secret, and the person receives an email to set their own password.'
                     )}
-                  </label>
-                  <div className="relative">
-                    <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type={showContactAdminPassword ? 'text' : 'password'}
-                      className={`${UI_CLASSES.input} pl-8 pr-8`}
-                      placeholder={tx(lang, 'F.eks. Test1234', 'e.g. Test1234')}
-                      value={contactAdminPassword}
-                      onChange={(e) => setContactAdminPassword(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowContactAdminPassword((prev) => !prev)}
-                      aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
-                    >
-                      {showContactAdminPassword ? (
-                        <EyeOff className="w-3.5 h-3.5" />
-                      ) : (
-                        <Eye className="w-3.5 h-3.5" />
-                      )}
-                    </button>
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-w-md">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[9px] font-bold uppercase tracking-tight text-neutral-500">
+                        {tx(lang, 'Stærk Adgangskode *', 'Strong Password *')}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleGenerateContactPassword}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black hover:bg-neutral-800 text-white text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="w-2.5 h-2.5 text-orange-500" />
+                        {tx(lang, 'Generer stærk kode', 'Generate strong')}
+                      </button>
+                    </div>
+
+                    <div className="relative">
+                      <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={showContactAdminPassword ? 'text' : 'password'}
+                        name="dtl-club-contact-password"
+                        autoComplete="new-password"
+                        className={`${UI_CLASSES.input} pl-8 pr-8 font-mono`}
+                        placeholder={tx(
+                          lang,
+                          'Min. 12 tegn (A-z + 0-9)',
+                          'Min. 12 chars (A-z + 0-9)'
+                        )}
+                        value={contactAdminPassword}
+                        onChange={(e) => setContactAdminPassword(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowContactAdminPassword((prev) => !prev)}
+                        aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                      >
+                        {showContactAdminPassword ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+
+                    {renderPasswordRequirements(contactPasswordCheck)}
                   </div>
-                </div>
-                <p className="text-[11px] text-neutral-500">
-                  {tx(
-                    lang,
-                    'Opretter en rigtig Firebase Auth-konto, så personen straks kan logge ind.',
-                    'Creates a real Firebase Auth account so the person can log in right away.'
-                  )}
-                </p>
+                )}
               </div>
             )}
 
@@ -873,7 +1181,11 @@ export default function ClubDetailView({
                     className="w-3.5 h-3.5 accent-orange-500 rounded cursor-pointer"
                   />
                   <span className="text-xs font-bold text-neutral-800">
-                    {tx(lang, 'Opret også som Klub-Admin med login', 'Also create as Club Admin with login')}
+                    {tx(
+                      lang,
+                      'Opret også som Klub-Admin med login',
+                      'Also create as Club Admin with login'
+                    )}
                   </span>
                 </label>
               </div>
@@ -960,38 +1272,40 @@ export default function ClubDetailView({
                     </div>
                   </div>
 
-                  <div
-                    className={`flex items-center justify-between pt-2 border-t ${
-                      contact.isPrimary ? 'border-neutral-800' : 'border-neutral-200'
-                    }`}
-                  >
-                    {!contact.isPrimary ? (
-                      <button
-                        type="button"
-                        onClick={() => handleSetPrimaryContact(contact.id)}
-                        className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-600 hover:text-orange-600 transition-colors cursor-pointer"
-                      >
-                        <Star className="w-3 h-3" />
-                        {tx(lang, 'Gør til primær', 'Make primary')}
-                      </button>
-                    ) : (
-                      <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-500">
-                        {tx(lang, 'Hovedkontakt', 'Main contact')}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveContact(contact.id)}
-                      className={`inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
-                        contact.isPrimary
-                          ? 'text-neutral-400 hover:text-orange-500'
-                          : 'text-neutral-500 hover:text-orange-600'
+                  {canManageClubs && (
+                    <div
+                      className={`flex items-center justify-between pt-2 border-t ${
+                        contact.isPrimary ? 'border-neutral-800' : 'border-neutral-200'
                       }`}
                     >
-                      <Trash2 className="w-3 h-3" />
-                      {tx(lang, 'Fjern', 'Remove')}
-                    </button>
-                  </div>
+                      {!contact.isPrimary ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSetPrimaryContact(contact.id)}
+                          className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-600 hover:text-orange-600 transition-colors cursor-pointer"
+                        >
+                          <Star className="w-3 h-3" />
+                          {tx(lang, 'Gør til primær', 'Make primary')}
+                        </button>
+                      ) : (
+                        <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                          {tx(lang, 'Hovedkontakt', 'Main contact')}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveContact(contact.id)}
+                        className={`inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+                          contact.isPrimary
+                            ? 'text-neutral-400 hover:text-orange-500'
+                            : 'text-neutral-500 hover:text-orange-600'
+                        }`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        {tx(lang, 'Fjern', 'Remove')}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -1020,30 +1334,32 @@ export default function ClubDetailView({
               {tx(lang, `Hold i ${club.name}`, `Teams in ${club.name}`)} ({orderedTeams.length})
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsQuickTeamOpen((prev) => !prev)}
-            className={`self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
-              isQuickTeamOpen
-                ? 'bg-orange-500 text-white hover:bg-orange-600'
-                : 'bg-black text-white hover:bg-neutral-900'
-            }`}
-          >
-            {isQuickTeamOpen ? (
-              <X className="w-3.5 h-3.5" />
-            ) : (
-              <Zap className="w-3.5 h-3.5 text-orange-500" />
-            )}
-            <span>
-              {isQuickTeamOpen
-                ? tx(lang, 'Luk Hurtig-opretter', 'Close Quick Creator')
-                : tx(lang, 'Hurtig-opret flere hold', 'Quick Create Teams')}
-            </span>
-          </button>
+          {canManageUsers && (
+            <button
+              type="button"
+              onClick={() => setIsQuickTeamOpen((prev) => !prev)}
+              className={`self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                isQuickTeamOpen
+                  ? 'bg-orange-500 text-white hover:bg-orange-600'
+                  : 'bg-black text-white hover:bg-neutral-900'
+              }`}
+            >
+              {isQuickTeamOpen ? (
+                <X className="w-3.5 h-3.5" />
+              ) : (
+                <Zap className="w-3.5 h-3.5 text-orange-500" />
+              )}
+              <span>
+                {isQuickTeamOpen
+                  ? tx(lang, 'Luk Hurtig-opretter', 'Close Quick Creator')
+                  : tx(lang, 'Hurtig-opret flere hold', 'Quick Create Teams')}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* HURTIG HOLD-OPRETTER PANEL */}
-        {isQuickTeamOpen && (
+        {isQuickTeamOpen && canManageUsers && (
           <div
             className={`border-b border-neutral-200 bg-neutral-950 text-white ${GLOBAL_SPACING.card} ${GLOBAL_SPACING.stack}`}
           >
@@ -1193,70 +1509,72 @@ export default function ClubDetailView({
         )}
 
         {/* OPRET ENKELT HOLD */}
-        <div className={`border-b border-neutral-100 bg-white ${GLOBAL_SPACING.card}`}>
-          <div
-            className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 items-end ${GLOBAL_SPACING.grid}`}
-          >
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Holdnavn *', 'Team Name *')}</label>
-              <input
-                type="text"
-                className={UI_CLASSES.input}
-                placeholder={tx(lang, 'F.eks. U17 Elite', 'e.g. U17 Elite')}
-                value={newTeam.name}
-                onChange={(e) => setNewTeam({ ...newTeam, name: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Årgang', 'Age Group')}</label>
-              <select
-                className={UI_CLASSES.select}
-                value={newTeam.ageGroup}
-                onChange={(e) => setNewTeam({ ...newTeam, ageGroup: e.target.value })}
-              >
-                <option value="">{tx(lang, 'Vælg årgang', 'Select age group')}</option>
-                {ageGroupsList.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Køn', 'Gender')}</label>
-              <select
-                className={UI_CLASSES.select}
-                value={newTeam.gender}
-                onChange={(e) => setNewTeam({ ...newTeam, gender: e.target.value })}
-              >
-                <option value="Male">{tx(lang, 'Drenge/Herrer', 'Boys / Men')}</option>
-                <option value="Female">{tx(lang, 'Piger/Kvinder', 'Girls / Women')}</option>
-                <option value="Mixed">{tx(lang, 'Blandet', 'Mixed')}</option>
-              </select>
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Niveau', 'Level')}</label>
-              <select
-                className={UI_CLASSES.select}
-                value={newTeam.level}
-                onChange={(e) => setNewTeam({ ...newTeam, level: e.target.value })}
-              >
-                <option value="Elite">Elite</option>
-                <option value="Performance">Performance</option>
-                <option value="Bredde">{tx(lang, 'Bredde', 'Grassroots')}</option>
-              </select>
-            </div>
-            <button
-              type="button"
-              onClick={handleCreateTeam}
-              disabled={isSubmitting}
-              className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-2 px-3 rounded-md transition-colors w-full flex items-center justify-center gap-1.5 cursor-pointer"
+        {canManageUsers && (
+          <div className={`border-b border-neutral-100 bg-white ${GLOBAL_SPACING.card}`}>
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 items-end ${GLOBAL_SPACING.grid}`}
             >
-              <Plus className="w-3 h-3 text-orange-500" strokeWidth={3} />
-              {tx(lang, 'Opret Hold', 'Create Team')}
-            </button>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Holdnavn *', 'Team Name *')}</label>
+                <input
+                  type="text"
+                  className={UI_CLASSES.input}
+                  placeholder={tx(lang, 'F.eks. U17 Elite', 'e.g. U17 Elite')}
+                  value={newTeam.name}
+                  onChange={(e) => setNewTeam({ ...newTeam, name: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Årgang', 'Age Group')}</label>
+                <select
+                  className={UI_CLASSES.select}
+                  value={newTeam.ageGroup}
+                  onChange={(e) => setNewTeam({ ...newTeam, ageGroup: e.target.value })}
+                >
+                  <option value="">{tx(lang, 'Vælg årgang', 'Select age group')}</option>
+                  {ageGroupsList.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Køn', 'Gender')}</label>
+                <select
+                  className={UI_CLASSES.select}
+                  value={newTeam.gender}
+                  onChange={(e) => setNewTeam({ ...newTeam, gender: e.target.value })}
+                >
+                  <option value="Male">{tx(lang, 'Drenge/Herrer', 'Boys / Men')}</option>
+                  <option value="Female">{tx(lang, 'Piger/Kvinder', 'Girls / Women')}</option>
+                  <option value="Mixed">{tx(lang, 'Blandet', 'Mixed')}</option>
+                </select>
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Niveau', 'Level')}</label>
+                <select
+                  className={UI_CLASSES.select}
+                  value={newTeam.level}
+                  onChange={(e) => setNewTeam({ ...newTeam, level: e.target.value })}
+                >
+                  <option value="Elite">Elite</option>
+                  <option value="Performance">Performance</option>
+                  <option value="Bredde">{tx(lang, 'Bredde', 'Grassroots')}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={handleCreateTeam}
+                disabled={isSubmitting}
+                className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-2 px-3 rounded-md transition-colors w-full flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3 h-3 text-orange-500" strokeWidth={3} />
+                {tx(lang, 'Opret Hold', 'Create Team')}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* HOLD-TABEL MED RÆKKEFØLGE-STYRING */}
         <div className="overflow-x-auto">
@@ -1288,11 +1606,13 @@ export default function ClubDetailView({
                 >
                   Status
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Handling', 'Action')}
-                </th>
+                {canManageUsers && (
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Handling', 'Action')}
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-100 bg-white">
@@ -1303,28 +1623,30 @@ export default function ClubDetailView({
                       <span className="text-[10px] font-mono font-bold text-neutral-400 w-4">
                         {index + 1}
                       </span>
-                      <div className="inline-flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => handleMoveTeam(index, 'up')}
-                          disabled={index === 0 || isReordering}
-                          aria-label={tx(lang, 'Flyt op', 'Move up')}
-                          title={tx(lang, 'Flyt op', 'Move up')}
-                          className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          <ChevronUp className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleMoveTeam(index, 'down')}
-                          disabled={index === orderedTeams.length - 1 || isReordering}
-                          aria-label={tx(lang, 'Flyt ned', 'Move down')}
-                          title={tx(lang, 'Flyt ned', 'Move down')}
-                          className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          <ChevronDown className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {canManageUsers && (
+                        <div className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTeam(index, 'up')}
+                            disabled={index === 0 || isReordering}
+                            aria-label={tx(lang, 'Flyt op', 'Move up')}
+                            title={tx(lang, 'Flyt op', 'Move up')}
+                            className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            <ChevronUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTeam(index, 'down')}
+                            disabled={index === orderedTeams.length - 1 || isReordering}
+                            aria-label={tx(lang, 'Flyt ned', 'Move down')}
+                            title={tx(lang, 'Flyt ned', 'Move down')}
+                            className="p-1 rounded border border-neutral-200 bg-white text-neutral-600 hover:border-orange-500 hover:text-orange-600 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            <ChevronDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </td>
                   <td className={`${GLOBAL_SPACING.cell} text-xs font-bold text-neutral-900`}>
@@ -1352,37 +1674,39 @@ export default function ClubDetailView({
                         : tx(lang, 'Inaktiv', 'Inactive')}
                     </span>
                   </td>
-                  <td className={`${GLOBAL_SPACING.cell} text-right`}>
-                    {team.isActive !== false ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onDeleteConfirm({
-                            type: 'team',
-                            id: team.id,
-                            name: team.name,
-                          })
-                        }
-                        className="text-[10px] font-bold uppercase tracking-wider text-neutral-500 hover:text-orange-600 transition-colors cursor-pointer"
-                      >
-                        {tx(lang, 'Deaktiver', 'Deactivate')}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onRestoreItem('team', team.id)}
-                        className="text-[10px] font-bold uppercase tracking-wider text-neutral-900 hover:text-orange-600 transition-colors cursor-pointer"
-                      >
-                        {tx(lang, 'Gendan', 'Restore')}
-                      </button>
-                    )}
-                  </td>
+                  {canManageUsers && (
+                    <td className={`${GLOBAL_SPACING.cell} text-right`}>
+                      {team.isActive !== false ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onDeleteConfirm({
+                              type: 'team',
+                              id: team.id,
+                              name: team.name,
+                            })
+                          }
+                          className="text-[10px] font-bold uppercase tracking-wider text-neutral-500 hover:text-orange-600 transition-colors cursor-pointer"
+                        >
+                          {tx(lang, 'Deaktiver', 'Deactivate')}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onRestoreItem('team', team.id)}
+                          className="text-[10px] font-bold uppercase tracking-wider text-neutral-900 hover:text-orange-600 transition-colors cursor-pointer"
+                        >
+                          {tx(lang, 'Gendan', 'Restore')}
+                        </button>
+                      )}
+                    </td>
+                  )}
                 </tr>
               ))}
               {orderedTeams.length === 0 && (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={canManageUsers ? 6 : 5}
                     className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
                   >
                     {tx(
@@ -1411,203 +1735,288 @@ export default function ClubDetailView({
               {tx(lang, `Personer tilknyttet ${club.name}`, `Members in ${club.name}`)}
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowAddressFields((prev) => !prev)}
-            className="self-start sm:self-auto px-2.5 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-700 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
-          >
-            {showAddressFields
-              ? tx(lang, 'Skjul adresse & foto', 'Hide address & photo')
-              : tx(lang, '+ Tilføj foto & adresse ved oprettelse', '+ Add photo & address')}
-          </button>
-        </div>
-
-        <div className={`border-b border-neutral-100 bg-white space-y-3 ${GLOBAL_SPACING.card}`}>
-          <div
-            className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 items-end ${GLOBAL_SPACING.grid}`}
-          >
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Navn *', 'Name *')}</label>
-              <input
-                type="text"
-                className={UI_CLASSES.input}
-                placeholder={tx(lang, 'Fulde navn', 'Full name')}
-                value={newUser.name}
-                onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>{tx(lang, 'Email *', 'Email *')}</label>
-              <input
-                type="email"
-                className={UI_CLASSES.input}
-                placeholder="email@club.com"
-                value={newUser.email}
-                onChange={(e) => setNewUser({ ...newUser, email: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>
-                {tx(lang, 'Primær Rolle', 'Primary Role')}
-              </label>
-              <select
-                className={UI_CLASSES.select}
-                value={newUser.primaryRole}
-                onChange={(e) =>
-                  setNewUser({ ...newUser, primaryRole: e.target.value as UserRole })
-                }
-              >
-                {clubUserRoles.map((role) => (
-                  <option key={role} value={role}>
-                    {getRoleLabel(role, lang)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className={UI_CLASSES.label}>
-                {tx(lang, 'Adgangskode *', 'Password *')}
-              </label>
-              <div className="relative">
-                <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type={showUserPassword ? 'text' : 'password'}
-                  className={`${UI_CLASSES.input} pl-8 pr-8`}
-                  placeholder={tx(lang, 'Min. 6 tegn', 'Min. 6 chars')}
-                  value={userPassword}
-                  onChange={(e) => setUserPassword(e.target.value)}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowUserPassword((prev) => !prev)}
-                  aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
-                >
-                  {showUserPassword ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
+          {canManageUsers && (
             <button
               type="button"
-              onClick={handleCreateClubUser}
-              disabled={isSubmitting}
-              className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-2 px-3 rounded-md transition-colors w-full flex items-center justify-center gap-1.5 cursor-pointer"
+              onClick={() => setShowAddressFields((prev) => !prev)}
+              className="self-start sm:self-auto px-2.5 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-700 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
             >
-              <Plus className="w-3 h-3 text-orange-500" strokeWidth={3} />
-              {isSubmitting
-                ? tx(lang, 'Opretter...', 'Creating...')
-                : tx(lang, 'Opret Bruger', 'Create User')}
+              {showAddressFields
+                ? tx(lang, 'Skjul adresse & foto', 'Hide address & photo')
+                : tx(lang, '+ Tilføj foto & adresse ved oprettelse', '+ Add photo & address')}
             </button>
-          </div>
-
-          {showAddressFields && (
-            <div
-              className={`bg-neutral-50 border border-neutral-200 rounded-lg space-y-3 ${GLOBAL_SPACING.card}`}
-            >
-              <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-lg bg-white border border-neutral-200 overflow-hidden flex items-center justify-center shrink-0">
-                  {userPhotoPreview ? (
-                    <img
-                      src={userPhotoPreview}
-                      alt="Preview"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <UserIcon className="w-5 h-5 text-neutral-400" />
-                  )}
-                </div>
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-200 bg-white text-[10px] font-bold uppercase tracking-wider text-neutral-900 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer">
-                  <Camera className="w-3.5 h-3.5 text-orange-500" />
-                  {tx(lang, 'Vælg profilbillede', 'Upload photo')}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleUserPhotoChange}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              <div
-                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 ${GLOBAL_SPACING.grid}`}
-              >
-                <div>
-                  <label className={UI_CLASSES.label}>{tx(lang, 'Telefon', 'Phone')}</label>
-                  <input
-                    type="tel"
-                    className={UI_CLASSES.input}
-                    placeholder="+45 12 34 56 78"
-                    value={newUser.phone}
-                    onChange={(e) => setNewUser({ ...newUser, phone: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <label className={UI_CLASSES.label}>
-                    {tx(lang, 'Fødselsdato', 'Date of Birth')}
-                  </label>
-                  <input
-                    type="date"
-                    className={UI_CLASSES.input}
-                    value={newUser.birthDate}
-                    onChange={(e) => setNewUser({ ...newUser, birthDate: e.target.value })}
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className={UI_CLASSES.label}>
-                    {tx(lang, 'Adresse', 'Street Address')}
-                  </label>
-                  <input
-                    type="text"
-                    className={UI_CLASSES.input}
-                    placeholder={tx(lang, 'Vejnavn og nummer', 'Street and number')}
-                    value={newUser.address}
-                    onChange={(e) => setNewUser({ ...newUser, address: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <label className={UI_CLASSES.label}>
-                    {tx(lang, 'Postnr.', 'Postal Code')}
-                  </label>
-                  <input
-                    type="text"
-                    className={UI_CLASSES.input}
-                    placeholder="6700"
-                    value={newUser.postalCode}
-                    onChange={(e) => setNewUser({ ...newUser, postalCode: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <label className={UI_CLASSES.label}>{tx(lang, 'By', 'City')}</label>
-                  <input
-                    type="text"
-                    className={UI_CLASSES.input}
-                    placeholder="Esbjerg"
-                    value={newUser.city}
-                    onChange={(e) => setNewUser({ ...newUser, city: e.target.value })}
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className={UI_CLASSES.label}>{tx(lang, 'Land', 'Country')}</label>
-                  <select
-                    className={UI_CLASSES.select}
-                    value={newUser.country}
-                    onChange={(e) => setNewUser({ ...newUser, country: e.target.value })}
-                  >
-                    {countriesList.map((c) => (
-                      <option key={c.code} value={c.code}>
-                        {isEn ? c.en : c.da} ({c.code})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
           )}
         </div>
+
+        {canManageUsers && (
+          <div className={`border-b border-neutral-100 bg-white space-y-3 ${GLOBAL_SPACING.card}`}>
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 items-end ${GLOBAL_SPACING.grid}`}
+            >
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Navn *', 'Name *')}</label>
+                <input
+                  type="text"
+                  name="dtl-club-user-name"
+                  autoComplete="off"
+                  className={UI_CLASSES.input}
+                  placeholder={tx(lang, 'Fulde navn', 'Full name')}
+                  value={newUser.name}
+                  onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>{tx(lang, 'Email *', 'Email *')}</label>
+                <input
+                  type="email"
+                  name="dtl-club-user-email"
+                  autoComplete="off"
+                  className={UI_CLASSES.input}
+                  placeholder="email@club.com"
+                  value={newUser.email}
+                  onChange={(e) => setNewUser({ ...newUser, email: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={UI_CLASSES.label}>
+                  {tx(lang, 'Primær Rolle', 'Primary Role')}
+                </label>
+                <select
+                  className={UI_CLASSES.select}
+                  value={newUser.primaryRole}
+                  onChange={(e) =>
+                    setNewUser({ ...newUser, primaryRole: e.target.value as UserRole })
+                  }
+                >
+                  {clubUserRoles.map((role) => (
+                    <option key={role} value={role}>
+                      {getRoleLabel(role, lang)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={handleCreateClubUser}
+                disabled={isSubmitting}
+                className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-2 px-3 rounded-md transition-colors w-full flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3 h-3 text-orange-500" strokeWidth={3} />
+                {isSubmitting
+                  ? tx(lang, 'Opretter...', 'Creating...')
+                  : userAuthMode === 'invite'
+                  ? tx(lang, 'Opret & Send Invitation', 'Create & Send Invite')
+                  : tx(lang, 'Opret Bruger', 'Create User')}
+              </button>
+            </div>
+
+            {/* SIKKER LOGIN-OPSÆTNING FOR NY KLUB-BRUGER */}
+            <div className="bg-neutral-50 border border-neutral-200 rounded-md p-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className={UI_CLASSES.label}>
+                  {tx(lang, 'Login & Adgangskode', 'Login & Password')}
+                </span>
+                <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                  {userAuthMode === 'invite'
+                    ? tx(lang, 'Online-standard', 'Online standard')
+                    : tx(
+                        lang,
+                        `Min. ${PASSWORD_MIN_LENGTH} tegn`,
+                        `Min. ${PASSWORD_MIN_LENGTH} chars`
+                      )}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-neutral-200/70 p-0.5 rounded-md max-w-md">
+                <button
+                  type="button"
+                  onClick={() => setUserAuthMode('invite')}
+                  className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    userAuthMode === 'invite'
+                      ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                      : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  <Mail className="w-3 h-3 shrink-0" />
+                  <span>{tx(lang, 'Send invitationsmail', 'Send invite email')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUserAuthMode('manual')}
+                  className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    userAuthMode === 'manual'
+                      ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                      : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  <KeyRound className="w-3 h-3 shrink-0" />
+                  <span>{tx(lang, 'Sæt kode manuelt (Test)', 'Manual password (Test)')}</span>
+                </button>
+              </div>
+
+              {userAuthMode === 'invite' ? (
+                <p className="text-[11px] text-neutral-600 leading-relaxed">
+                  {tx(
+                    lang,
+                    'Anbefalet til rigtige brugere: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og brugeren modtager en mail til selv at vælge sin adgangskode.',
+                    'Recommended for real users: The account is created with a random background secret, and the user receives an email to set their own password.'
+                  )}
+                </p>
+              ) : (
+                <div className="space-y-2 max-w-md">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[9px] font-bold uppercase tracking-tight text-neutral-500">
+                      {tx(lang, 'Stærk Adgangskode *', 'Strong Password *')}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleGenerateUserPassword}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black hover:bg-neutral-800 text-white text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="w-2.5 h-2.5 text-orange-500" />
+                      {tx(lang, 'Generer stærk kode', 'Generate strong')}
+                    </button>
+                  </div>
+
+                  <div className="relative">
+                    <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      name="dtl-club-user-password"
+                      autoComplete="new-password"
+                      className={`${UI_CLASSES.input} pl-8 pr-8 font-mono`}
+                      placeholder={tx(
+                        lang,
+                        'Min. 12 tegn (A-z + 0-9)',
+                        'Min. 12 chars (A-z + 0-9)'
+                      )}
+                      value={userPassword}
+                      onChange={(e) => setUserPassword(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowUserPassword((prev) => !prev)}
+                      aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                    >
+                      {showUserPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  {renderPasswordRequirements(userPasswordCheck)}
+                </div>
+              )}
+            </div>
+
+            {showAddressFields && (
+              <div
+                className={`bg-neutral-50 border border-neutral-200 rounded-lg space-y-3 ${GLOBAL_SPACING.card}`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-lg bg-white border border-neutral-200 overflow-hidden flex items-center justify-center shrink-0">
+                    {userPhotoPreview ? (
+                      <img
+                        src={userPhotoPreview}
+                        alt="Preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <UserIcon className="w-5 h-5 text-neutral-400" />
+                    )}
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-200 bg-white text-[10px] font-bold uppercase tracking-wider text-neutral-900 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer">
+                    <Camera className="w-3.5 h-3.5 text-orange-500" />
+                    {tx(lang, 'Vælg profilbillede', 'Upload photo')}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleUserPhotoChange}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 ${GLOBAL_SPACING.grid}`}
+                >
+                  <div>
+                    <label className={UI_CLASSES.label}>{tx(lang, 'Telefon', 'Phone')}</label>
+                    <input
+                      type="tel"
+                      className={UI_CLASSES.input}
+                      placeholder="+45 12 34 56 78"
+                      value={newUser.phone}
+                      onChange={(e) => setNewUser({ ...newUser, phone: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className={UI_CLASSES.label}>
+                      {tx(lang, 'Fødselsdato', 'Date of Birth')}
+                    </label>
+                    <input
+                      type="date"
+                      className={UI_CLASSES.input}
+                      value={newUser.birthDate}
+                      onChange={(e) => setNewUser({ ...newUser, birthDate: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={UI_CLASSES.label}>
+                      {tx(lang, 'Adresse', 'Street Address')}
+                    </label>
+                    <input
+                      type="text"
+                      className={UI_CLASSES.input}
+                      placeholder={tx(lang, 'Vejnavn og nummer', 'Street and number')}
+                      value={newUser.address}
+                      onChange={(e) => setNewUser({ ...newUser, address: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className={UI_CLASSES.label}>
+                      {tx(lang, 'Postnr.', 'Postal Code')}
+                    </label>
+                    <input
+                      type="text"
+                      className={UI_CLASSES.input}
+                      placeholder="6700"
+                      value={newUser.postalCode}
+                      onChange={(e) => setNewUser({ ...newUser, postalCode: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className={UI_CLASSES.label}>{tx(lang, 'By', 'City')}</label>
+                    <input
+                      type="text"
+                      className={UI_CLASSES.input}
+                      placeholder="Esbjerg"
+                      value={newUser.city}
+                      onChange={(e) => setNewUser({ ...newUser, city: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={UI_CLASSES.label}>{tx(lang, 'Land', 'Country')}</label>
+                    <select
+                      className={UI_CLASSES.select}
+                      value={newUser.country}
+                      onChange={(e) => setNewUser({ ...newUser, country: e.target.value })}
+                    >
+                      {countriesList.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {isEn ? c.en : c.da} ({c.code})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-neutral-200">
@@ -1681,46 +2090,50 @@ export default function ClubDetailView({
                       >
                         {tx(lang, 'Kort', 'Card')}
                       </button>
-                      {u.isActive !== false ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDeleteConfirm({
-                              type: 'user',
-                              id: u.id,
-                              name: u.name || u.email || u.id,
-                              mode: 'soft',
-                            })
-                          }
-                          className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Deaktiver', 'Deactivate')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onRestoreItem('user', u.id)}
-                          className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
-                        >
-                          {tx(lang, 'Gendan', 'Restore')}
-                        </button>
+                      {canManageUsers && (
+                        <>
+                          {u.isActive !== false ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onDeleteConfirm({
+                                  type: 'user',
+                                  id: u.id,
+                                  name: u.name || u.email || u.id,
+                                  mode: 'soft',
+                                })
+                              }
+                              className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-500 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
+                            >
+                              {tx(lang, 'Deaktiver', 'Deactivate')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onRestoreItem('user', u.id)}
+                              className="px-2 py-1 rounded-md bg-neutral-900 text-white text-[9px] font-bold uppercase tracking-wider hover:bg-orange-500 transition-colors cursor-pointer"
+                            >
+                              {tx(lang, 'Gendan', 'Restore')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDeleteConfirm({
+                                type: 'user',
+                                id: u.id,
+                                name: u.name || u.email || u.id,
+                                mode: 'permanent',
+                              })
+                            }
+                            title={tx(lang, 'Slet permanent', 'Delete permanently')}
+                            aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
+                            className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onDeleteConfirm({
-                            type: 'user',
-                            id: u.id,
-                            name: u.name || u.email || u.id,
-                            mode: 'permanent',
-                          })
-                        }
-                        title={tx(lang, 'Slet permanent', 'Delete permanently')}
-                        aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
-                        className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
                     </div>
                   </td>
                 </tr>
