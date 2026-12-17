@@ -4,10 +4,25 @@ import { useState, FormEvent, use } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import Image from 'next/image';
-// RETTET: Stien er justeret til at være 3 niveauer op i stedet for 4.
+import { collection, query, where, getDocs } from 'firebase/firestore';
+import { db } from '@/firebase/config';
+import { UserRole } from '@/lib/server/data';
 import { signInUser } from '../../../../firebase/auth'; 
 import { useLanguage, Language } from '../../../../components/LanguageContext';
 import validateLang from '@/lib/lang';
+
+const dtlStaffRoles: UserRole[] = [
+    UserRole.DTLOwner,
+    UserRole.DTLCEO,
+    UserRole.DTLCFO,
+    UserRole.DTLAdmin,
+    UserRole.Developer,
+    UserRole.Tester,
+    UserRole.DTLSupport,
+    UserRole.DTLSales,
+    UserRole.DTLContent,
+    UserRole.CustomRole
+];
 
 export default function LoginPage({
     params: paramsPromise
@@ -38,11 +53,37 @@ export default function LoginPage({
         setLoading(true);
 
         try {
-            // OPDATERET: Bruger nu den genanvendelige signInUser servicefunktion
-            await signInUser(email, password); 
-            router.push(`/${language}/dashboard`);
+            const cleanEmail = email.trim().toLowerCase();
+            await signInUser(cleanEmail, password);
+
+            // 1. Ejer lander altid direkte på Super Admin
+            if (cleanEmail === 'carstenhilding@gmail.com') {
+                router.push(`/${language}/super-admin`);
+                return;
+            }
+
+            // 2. Tjek om brugeren er DTL-medarbejder i Firestore
+            let isDtlStaff = false;
+            try {
+                const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
+                const querySnapshot = await getDocs(q);
+                querySnapshot.forEach((docSnap) => {
+                    const data = docSnap.data();
+                    if (data.isDTLStaff === true || data.isOwner === true || dtlStaffRoles.includes(data.role as UserRole)) {
+                        isDtlStaff = true;
+                    }
+                });
+            } catch (dbError) {
+                console.error('Kunne ikke tjekke brugerrolle ved login:', dbError);
+            }
+
+            // 3. Send DTL-ansatte til Super Admin, alle andre til Dashboard
+            if (isDtlStaff) {
+                router.push(`/${language}/super-admin`);
+            } else {
+                router.push(`/${language}/dashboard`);
+            }
         } catch (firebaseError: any) {
-            // Fejlkoder fra Firebase Auth forbliver de samme
             if (
                 firebaseError.code === 'auth/invalid-email' || 
                 firebaseError.code === 'auth/user-not-found' || 
@@ -59,7 +100,6 @@ export default function LoginPage({
     };
 
     return (
-        // OPDATERET: Hele containeren er nu en flex-boks, der centrerer indholdet
         <main className="relative flex min-h-screen items-center justify-center py-12 px-4 sm:px-6 lg:px-8">
             {/* Baggrundsbillede */}
             <Image
@@ -72,13 +112,13 @@ export default function LoginPage({
             {/* Overlay */}
             <div className="absolute inset-0 bg-black opacity-70 z-10"></div>
 
-            {/* Login-boks (nu fuldt responsiv) */}
+            {/* Login-boks (fuldt responsiv) */}
             <div className="relative w-full max-w-md bg-white rounded-lg shadow-xl p-6 sm:p-8 space-y-6 text-black z-20">
                 <div className="flex justify-center">
                     <Image
                         src="/images/logo.png"
                         alt="Down The Line Logo"
-                        width={200} // Lidt større logo
+                        width={200}
                         height={37}
                         priority
                     />
@@ -137,10 +177,7 @@ export default function LoginPage({
                         {loading ? (lang === 'da' ? 'Logger ind...' : 'Logging in...') : translations.loginButton}
                     </button>
                 </form>
-
-                {/* FJERNEDE: Signup/Opret Bruger sektionen for at begrænse adgang i testfasen. */}
-
             </div>
         </main>
     );
-}
+} 

@@ -1,118 +1,259 @@
-// lib/server/data.ts
 import { db } from "@/firebase/config";
 import { doc, getDoc } from "firebase/firestore";
 
-// Abonnementniveauer
+// Abonnementniveauer (Inkl. Enterprise + Federation/Forbund)
 export type SubscriptionLevel =
   'Starter' | 'Advance' | 'Expert' | 
   'Essential' | 'Growth' | 'Complete' | 
-  'Performance' | 'Elite' | 'Enterprise'; 
+  'Performance' | 'Elite' | 'Enterprise' | 
+  'Federation';
 
-// Roller - Opdateret med specialist-roller og CustomRole
+// Roller - Opdelt skarpt mellem DTL Interne Roller og Klub Roller
 export enum UserRole {
-  // Tekniske roller
   Unauthenticated = 'unauthenticated',
-  Developer = 'developer',
-  Tester = 'tester',
-  CustomRole = 'custom_role', // NY: Til specielle tilfælde
 
-  // Ledelse & Administration
+  // ==========================================
+  // 1. DTL INTERNE ROLLER (Down The Line Staff)
+  // ==========================================
+  DTLOwner = 'dtl_owner',       // Ejer (Carsten Hilding Larsen) - God Mode
+  DTLCEO = 'dtl_ceo',           // Direktion / CEO
+  DTLCFO = 'dtl_cfo',           // Økonomichef / CFO
+  DTLAdmin = 'dtl_admin',       // Systemadministrator
+  Developer = 'developer',      // Lead / Systemudvikler
+  Tester = 'tester',            // QA & Test
+  DTLSupport = 'dtl_support',   // Kundeservice & Onboarding
+  DTLSales = 'dtl_sales',       // Salg & Account Managers
+  DTLContent = 'dtl_content',   // Fodboldfaglig Redaktør (Global Library)
+  CustomRole = 'custom_role',   // Specialtilpasset rolle
+
+  // ==========================================
+  // 2. KLUB ROLLER (Kunder / Klubber)
+  // ==========================================
   ClubOwner = 'club_owner',
   ClubAdmin = 'club_admin',
   Management = 'management', 
   AcademyDirector = 'academy_director', 
 
-  // Trænere (Coaching Staff - General)
   HeadOfCoach = 'head_of_coach',
   YouthDevelopmentCoach = 'youth_development_coach',
-  Coach = 'coach', // Head Coach
+  Coach = 'coach', 
   AssistantCoach = 'assistant_coach',
   
-  // Trænere (Specialister - NYE)
   KeeperCoach = 'keeper_coach',
   TransitionsCoach = 'transitions_coach',
-  IndividualCoach = 'individual_coach', // NY
-  DefenseCoach = 'defense_coach',       // NY
-  AttackCoach = 'attack_coach',         // NY
-  DeadBallCoach = 'dead_ball_coach',    // NY
+  IndividualCoach = 'individual_coach',
+  DefenseCoach = 'defense_coach',       
+  AttackCoach = 'attack_coach',         
+  DeadBallCoach = 'dead_ball_coach',    
   
-  // Performance & Medical
   FitnessCoach = 'fitness_coach', 
   Physio = 'physio', 
-
-  // Analyse
   Analyst = 'analyst', 
 
-  // Hold & Spillere
   TeamLead = 'team_lead', 
   Player = 'player',
   Parent = 'parent', 
-  
-  // Scouting & Eksterne
   Scout = 'scout', 
   ExternalPlayer = 'external_player'
+}
+
+// Granulære rettigheder for DTL-ansatte i Super Admin
+export interface DTLStaffPermissions {
+  canManageClubs: boolean;         // Oprette, redigere og slette klubber
+  canManageUsers: boolean;         // Håndtere brugere og hold (Support)
+  canViewFinances: boolean;        // Se MRR, fakturaer, abonnementer og kuponer
+  canManageGlobalLibrary: boolean; // Oprette/redigere officielle DTL Master-øvelser
+  canManageAICenter: boolean;      // Justere AI-modeller og risikotolerance
+  canManageAPIGateway: boolean;    // Styre 3. parts integrationer (Veo, Catapult, Wyscout)
+  canImpersonateUsers: boolean;    // "Log ind som" (Support med Zero-Trust sløring)
+  canManageDTLStaff: boolean;      // Oprette og styre andre DTL-ansatte (Kun Ejer/CEO/Admin)
+}
+
+export interface DTLClubContact {
+  id: string;
+  name: string;
+  role: string;
+  email: string;
+  phone?: string;
+  isPrimary?: boolean;
+}
+
+export interface DTLClub {
+  id: string;
+  name: string;
+  country: string;
+  foundedYear?: number;
+  logoUrl?: string;
+  subscriptionLevel: SubscriptionLevel;
+  isActive: boolean;
+  createdAt: number;
+  contacts?: DTLClubContact[];
+  
+  integrations?: {
+    veoEnabled?: boolean;
+    wyscoutEnabled?: boolean;
+    catapultEnabled?: boolean;
+    wyscoutApiKeyId?: string; 
+  };
+
+  aiSettings?: {
+    physioRiskTolerance?: 'Low' | 'Medium' | 'High';
+    autoTaggingEnabled?: boolean;
+    predictiveSessionEnabled?: boolean;
+  };
+
+  tenantConfig?: {
+    parentFederationId?: string;
+    primaryColorHex?: string;
+    secondaryColorHex?: string;
+    customLogoUrl?: string;
+  };
 }
 
 export interface DTLUser {
   id: string;
   role: UserRole;
+  secondaryRoles?: UserRole[];
   subscriptionLevel: SubscriptionLevel;
   name: string;
   email?: string;
+  title?: string; // F.eks. "Founder & Owner" eller "Senior Sales Executive"
   clubId?: string;
   clubName?: string;
   clubFunction?: string;
   teamId?: string;
+  teamName?: string; 
+  isActive?: boolean;
+  isDTLStaff?: boolean; 
+  isOwner?: boolean; // Beskyttelses-flag: Ejer kan aldrig slettes
+
+  // Adressekort & Profiloplysninger
+  photoUrl?: string;
+  phone?: string;
+  birthDate?: string;
+  address?: string;
+  postalCode?: string;
+  city?: string;
+  country?: string;
+  emergencyContactName?: string;
+  emergencyContactPhone?: string;
+  adminNotes?: string; // Kun synlig og redigerbar for Super Admin
+  
+  impersonatedByUserId?: string;
+  privacyShieldEnabled?: boolean;
+
+  // Udvidet rettighedsobjekt (Både til klub-overrides og DTL-ansatte)
+  customPermissions?: Partial<DTLStaffPermissions> & {
+    canViewMedical?: boolean;
+    canEditCurriculum?: boolean;
+    canViewVideo?: boolean;
+  };
 }
 
+export interface DTLTeam {
+  id: string;
+  clubId: string;
+  name: string;
+  ageGroup: string;
+  gender: 'Male' | 'Female' | 'Mixed';
+  level: string;
+  sortOrder?: number;
+  isActive: boolean;
+  createdAt: number;
+}
+
+// Fuld adgangspakke til Ejer (Carsten Hilding Larsen)
+export const FULL_OWNER_PERMISSIONS: DTLStaffPermissions = {
+  canManageClubs: true,
+  canManageUsers: true,
+  canViewFinances: true,
+  canManageGlobalLibrary: true,
+  canManageAICenter: true,
+  canManageAPIGateway: true,
+  canImpersonateUsers: true,
+  canManageDTLStaff: true,
+};
+
 export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
-  if (!userId) {
-    return { 
-        id: 'dev-bypass', 
-        role: UserRole.Developer,  // <--- ÆNDRET FRA Unauthenticated
-        subscriptionLevel: 'Enterprise', 
-        name: 'Developer Bypass',
-        // TILFØJET: Mock IDs så Club/Team library virker i dev-mode
-        clubId: 'dev-club-123',
-        teamId: 'dev-team-123'
-    };
-  }
+  // Når du arbejder i dev/cloudshell, logger systemet dig ind som Ejer (Carsten Hilding Larsen)
+  const targetId = userId || 'owner-carsten-hilding';
 
   try {
-    const userDocRef = doc(db, "users", userId);
+    const userDocRef = doc(db, "users", targetId);
     const userSnap = await getDoc(userDocRef);
 
     if (userSnap.exists()) {
       const data = userSnap.data();
+      const isOwnerAccount =
+        targetId === 'owner-carsten-hilding' ||
+        data.email === 'carstenhilding@gmail.com' ||
+        data.role === UserRole.DTLOwner;
+
       return {
-        id: userId,
-        role: (data.role as UserRole) || UserRole.Coach,
+        id: targetId,
+        role: isOwnerAccount ? UserRole.DTLOwner : ((data.role as UserRole) || UserRole.Coach),
+        secondaryRoles: data.secondaryRoles || [],
         subscriptionLevel: (data.subscriptionLevel as SubscriptionLevel) || 'Starter',
         name: data.fullName || data.name || 'Ukendt Bruger',
+        email: data.email,
+        title: data.title,
         clubId: data.clubId,
         clubName: data.clubName,
-        clubFunction: data.clubFunction,
-        teamId: data.teamId
+        teamId: data.teamId,
+        teamName: data.teamName,
+        isActive: data.isActive !== false,
+        isDTLStaff: isOwnerAccount ? true : (data.isDTLStaff === true), 
+        isOwner: isOwnerAccount,
+        photoUrl: data.photoUrl || '',
+        phone: data.phone || '',
+        birthDate: data.birthDate || '',
+        address: data.address || '',
+        postalCode: data.postalCode || '',
+        city: data.city || '',
+        country: data.country || 'DK',
+        emergencyContactName: data.emergencyContactName || '',
+        emergencyContactPhone: data.emergencyContactPhone || '',
+        adminNotes: data.adminNotes || '',
+        customPermissions: isOwnerAccount ? FULL_OWNER_PERMISSIONS : data.customPermissions,
+        impersonatedByUserId: data.impersonatedByUserId,
+        privacyShieldEnabled: data.privacyShieldEnabled
       };
     }
   } catch (error) {
     console.error("Fejl ved hentning af bruger fra Firestore:", error);
   }
 
-  // Fallback til Developer i dev-mode
+  // Fallback til Ejer-profil i udviklingsmiljøet
   return {
-    id: userId,
-    role: UserRole.Developer, 
+    id: targetId,
+    role: UserRole.DTLOwner, 
     subscriptionLevel: 'Enterprise', 
-    name: 'Dev Bruger (Mangler i Firestore)',
-    clubName: 'System Dev',
-    // TILFØJET: Mock IDs så Club/Team library virker hvis bruger ikke findes
+    name: 'Carsten Hilding Larsen',
+    email: 'carstenhilding@gmail.com',
+    title: 'Founder & Owner',
+    clubName: 'Down The Line HQ',
     clubId: 'dev-club-123',
-    teamId: 'dev-team-123'
+    teamId: 'dev-team-123',
+    country: 'DK',
+    isDTLStaff: true,
+    isOwner: true,
+    customPermissions: FULL_OWNER_PERMISSIONS
   };
 }
 
-// Mock data funktion
+export async function fetchClubs(): Promise<DTLClub[]> {
+  return [
+    {
+      id: 'club-1',
+      name: 'FC Down The Line',
+      country: 'DK',
+      subscriptionLevel: 'Enterprise',
+      isActive: true,
+      createdAt: Date.now()
+    }
+  ];
+}
+
 export async function fetchSessionPlannerData(userId: string, accessLevel: SubscriptionLevel, userRole: UserRole) {
     const teamRoster = [
         { name: 'Emil M.', available: true, status: 'Ready' },
@@ -130,9 +271,9 @@ export async function fetchSessionPlannerData(userId: string, accessLevel: Subsc
     ];
     
     const showReadiness = ['Elite', 'Enterprise', 'Performance'].includes(accessLevel) || 
-                          [UserRole.HeadOfCoach, UserRole.AcademyDirector, UserRole.Physio, UserRole.FitnessCoach].includes(userRole);
+                          [UserRole.HeadOfCoach, UserRole.AcademyDirector, UserRole.Physio, UserRole.FitnessCoach, UserRole.DTLOwner].includes(userRole);
     
-    const canEditCurriculum = [UserRole.HeadOfCoach, UserRole.AcademyDirector, UserRole.ClubAdmin, UserRole.Developer].includes(userRole);
+    const canEditCurriculum = [UserRole.HeadOfCoach, UserRole.AcademyDirector, UserRole.ClubAdmin, UserRole.Developer, UserRole.DTLOwner].includes(userRole);
 
     return {
         teamRoster,
@@ -141,7 +282,7 @@ export async function fetchSessionPlannerData(userId: string, accessLevel: Subsc
         accessFlags: {
             showReadiness,
             canEditCurriculum,
-            isDeveloper: userRole === UserRole.Developer,
+            isDeveloper: userRole === UserRole.Developer || userRole === UserRole.DTLOwner,
             showFullRoster: true,
         },
     };

@@ -1,42 +1,238 @@
-"use client";
+// components/UserContext.tsx
+'use client';
 
 import React, { createContext, useContext, useState, ReactNode, useEffect } from 'react';
-import { DTLUser, SubscriptionLevel, UserRole } from '@/lib/server/data';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { auth, db } from '@/firebase/config';
+import { signOutUser } from '@/firebase/auth';
+import {
+  DTLUser,
+  SubscriptionLevel,
+  UserRole,
+  FULL_OWNER_PERMISSIONS,
+} from '@/lib/server/data';
 
 interface UserContextType {
   user: DTLUser;
+  baseUser: DTLUser;
+  isAuthLoading: boolean;
   setUser: (user: DTLUser) => void;
-  // Hjælpefunktion til udviklere
   updateSubscription: (level: SubscriptionLevel) => void;
 }
 
 const UserContext = createContext<UserContextType | undefined>(undefined);
 
-export function UserProvider({ 
-  children, 
-  initialUser 
-}: { 
-  children: ReactNode; 
-  initialUser: DTLUser; 
-}) {
-  const [user, setUser] = useState<DTLUser>(initialUser);
+const dtlStaffRoles: UserRole[] = [
+  UserRole.DTLOwner,
+  UserRole.DTLCEO,
+  UserRole.DTLCFO,
+  UserRole.DTLAdmin,
+  UserRole.Developer,
+  UserRole.Tester,
+  UserRole.DTLSupport,
+  UserRole.DTLSales,
+  UserRole.DTLContent,
+  UserRole.CustomRole,
+];
 
-  // Sikrer at vi synkroniserer hvis server-data ændrer sig (f.eks. ved rigtig login/logout)
+export function UserProvider({
+  children,
+  initialUser,
+}: {
+  children: ReactNode;
+  initialUser: DTLUser;
+}) {
+  const [baseUser, setBaseUser] = useState<DTLUser>(initialUser);
+  const [user, setUser] = useState<DTLUser>(initialUser);
+  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+
   useEffect(() => {
-    setUser(initialUser);
+    let isMounted = true;
+
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (!isMounted) return;
+
+      // Ingen aktiv Firebase Auth-session (dev-fallback i Cloud Shell, så du ikke låses ude)
+      if (!firebaseUser) {
+        setBaseUser(initialUser);
+        setUser(initialUser);
+        setIsAuthLoading(false);
+        return;
+      }
+
+      try {
+        const cleanEmail = (firebaseUser.email || '').trim().toLowerCase();
+        let matchedId: string | null = null;
+        let matchedData: Record<string, any> | null = null;
+
+        // 1. Prøv direkte opslag på brugerens Firebase Auth UID
+        const uidSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+        if (uidSnap.exists()) {
+          matchedId = uidSnap.id;
+          matchedData = uidSnap.data();
+        }
+
+        // 2. Prøv opslag på gemt authUid-felt
+        if (!matchedData) {
+          const authUidSnap = await getDocs(
+            query(collection(db, 'users'), where('authUid', '==', firebaseUser.uid))
+          );
+          if (!authUidSnap.empty) {
+            const firstDoc = authUidSnap.docs[0];
+            matchedId = firstDoc.id;
+            matchedData = firstDoc.data();
+          }
+        }
+
+        // 3. Prøv opslag på email (små bogstaver + evt. original stavning)
+        if (!matchedData && cleanEmail) {
+          const emailSnap = await getDocs(
+            query(collection(db, 'users'), where('email', '==', cleanEmail))
+          );
+          let docs = emailSnap.docs;
+
+          if (docs.length === 0 && firebaseUser.email && firebaseUser.email !== cleanEmail) {
+            const rawEmailSnap = await getDocs(
+              query(collection(db, 'users'), where('email', '==', firebaseUser.email))
+            );
+            docs = rawEmailSnap.docs;
+          }
+
+          if (docs.length > 0) {
+            const preferred =
+              (cleanEmail === 'carstenhilding@gmail.com'
+                ? docs.find(
+                    (d) =>
+                      d.id === 'owner-carsten-hilding' ||
+                      d.data().role === UserRole.DTLOwner ||
+                      d.data().isOwner === true
+                  )
+                : undefined) ||
+              docs.find((d) => d.data().isActive !== false) ||
+              docs[0];
+
+            matchedId = preferred.id;
+            matchedData = preferred.data();
+          }
+        }
+
+        if (!isMounted) return;
+
+        // Hvis ejer logger ind uden separat dokument, bruges initialUser
+        if (!matchedData) {
+          if (cleanEmail === 'carstenhilding@gmail.com') {
+            setBaseUser(initialUser);
+            setUser(initialUser);
+          } else {
+            // Ukendt bruger i Firestore -> log ud og send tilbage til login
+            await signOutUser();
+            const pathLang = window.location.pathname.startsWith('/en') ? 'en' : 'da';
+            window.location.href = `/${pathLang}/login`;
+            return;
+          }
+          setIsAuthLoading(false);
+          return;
+        }
+
+        const isOwnerAccount =
+          matchedId === 'owner-carsten-hilding' ||
+          matchedData.role === UserRole.DTLOwner ||
+          matchedData.isOwner === true;
+
+        // Bloker adgang hvis brugeren er deaktiveret
+        if (matchedData.isActive === false && !isOwnerAccount) {
+          await signOutUser();
+          const pathLang = window.location.pathname.startsWith('/en') ? 'en' : 'da';
+          window.location.href = `/${pathLang}/login`;
+          return;
+        }
+
+        // Hent klubnavn hvis clubId findes men clubName mangler
+        let resolvedClubName = matchedData.clubName || '';
+        if (!resolvedClubName && matchedData.clubId) {
+          try {
+            const clubSnap = await getDoc(doc(db, 'clubs', matchedData.clubId));
+            if (clubSnap.exists()) {
+              resolvedClubName = clubSnap.data().name || '';
+            }
+          } catch (clubError) {
+            console.error('Kunne ikke hente klubnavn for bruger:', clubError);
+          }
+        }
+
+        const roleValue = isOwnerAccount
+          ? UserRole.DTLOwner
+          : ((matchedData.role as UserRole) || UserRole.Coach);
+
+        const isDtlStaff =
+          isOwnerAccount ||
+          matchedData.isDTLStaff === true ||
+          dtlStaffRoles.includes(roleValue);
+
+        const resolvedUser: DTLUser = {
+          id: matchedId || firebaseUser.uid,
+          role: roleValue,
+          secondaryRoles: matchedData.secondaryRoles || [],
+          subscriptionLevel:
+            (matchedData.subscriptionLevel as SubscriptionLevel) || 'Starter',
+          name: matchedData.fullName || matchedData.name || cleanEmail || 'Bruger',
+          email: matchedData.email || cleanEmail,
+          title: matchedData.title || '',
+          clubId: matchedData.clubId,
+          clubName: resolvedClubName,
+          clubFunction: matchedData.clubFunction || '',
+          teamId: matchedData.teamId,
+          teamName: matchedData.teamName,
+          isActive: matchedData.isActive !== false,
+          isDTLStaff: isDtlStaff,
+          isOwner: isOwnerAccount,
+          photoUrl: matchedData.photoUrl || '',
+          phone: matchedData.phone || '',
+          birthDate: matchedData.birthDate || '',
+          address: matchedData.address || '',
+          postalCode: matchedData.postalCode || '',
+          city: matchedData.city || '',
+          country: matchedData.country || 'DK',
+          emergencyContactName: matchedData.emergencyContactName || '',
+          emergencyContactPhone: matchedData.emergencyContactPhone || '',
+          adminNotes: matchedData.adminNotes || '',
+          customPermissions: isOwnerAccount
+            ? FULL_OWNER_PERMISSIONS
+            : matchedData.customPermissions,
+          impersonatedByUserId: matchedData.impersonatedByUserId,
+          privacyShieldEnabled: matchedData.privacyShieldEnabled,
+        };
+
+        if (!isMounted) return;
+        setBaseUser(resolvedUser);
+        setUser(resolvedUser);
+      } catch (error) {
+        console.error('Fejl ved indlæsning af indlogget bruger:', error);
+      } finally {
+        if (isMounted) {
+          setIsAuthLoading(false);
+        }
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, [initialUser]);
 
-  // Funktion til at simulere skift af abonnement (Kun for Developers)
   const updateSubscription = (level: SubscriptionLevel) => {
-    console.log("Switching to level:", level);
-    setUser(prev => ({
+    setUser((prev) => ({
       ...prev,
-      subscriptionLevel: level
+      subscriptionLevel: level,
     }));
   };
 
   return (
-    <UserContext.Provider value={{ user, setUser, updateSubscription }}>
+    <UserContext.Provider
+      value={{ user, baseUser, isAuthLoading, setUser, updateSubscription }}
+    >
       {children}
     </UserContext.Provider>
   );
