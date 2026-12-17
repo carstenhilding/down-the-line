@@ -2,7 +2,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Shield, Info, X, UserCheck } from 'lucide-react';
+import { Shield, Info, X, UserCheck, KeyRound, Eye, EyeOff } from 'lucide-react';
 import {
   UserRole,
   SubscriptionLevel,
@@ -10,7 +10,8 @@ import {
   DTLClubContact,
 } from '@/lib/server/data';
 import { db } from '@/firebase/config';
-import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import { createAuthUserAsAdmin } from '@/firebase/auth';
+import { collection, addDoc, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
@@ -62,6 +63,8 @@ export default function ClubsTab({
   const [newClub, setNewClub] = useState(EMPTY_CLUB_FORM);
   const [primaryContact, setPrimaryContact] = useState(EMPTY_PRIMARY_CONTACT);
   const [createAsClubAdmin, setCreateAsClubAdmin] = useState(true);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -100,10 +103,36 @@ export default function ClubsTab({
       return;
     }
 
+    const shouldCreateAdminLogin = hasContactInput && createAsClubAdmin;
+
+    if (shouldCreateAdminLogin && adminPassword.trim().length < 6) {
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Adgangskoden til Klub-Administratoren skal være mindst 6 tegn.',
+          'The Club Administrator password must be at least 6 characters.'
+        ),
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     onFeedback(null);
 
     try {
+      const cleanContactEmail = primaryContact.email.trim().toLowerCase();
+
+      // 1. Opret Firebase Auth login først (hvis valgt), så vi undgår klubber uden login ved fejl
+      let createdAuthUser: { uid: string; email: string } | null = null;
+      if (shouldCreateAdminLogin) {
+        createdAuthUser = await createAuthUserAsAdmin(
+          cleanContactEmail,
+          adminPassword.trim()
+        );
+      }
+
+      // 2. Upload evt. klublogo
       let uploadedLogoUrl = '';
       if (logoFile) {
         uploadedLogoUrl = await uploadClubLogo(logoFile);
@@ -117,13 +146,14 @@ export default function ClubsTab({
               role:
                 primaryContact.role.trim() ||
                 tx(lang, 'Primær Kontaktperson', 'Primary Contact'),
-              email: primaryContact.email.trim(),
+              email: cleanContactEmail,
               phone: primaryContact.phone.trim(),
               isPrimary: true,
             },
           ]
         : [];
 
+      // 3. Opret klubben i Firestore
       const clubsRef = collection(db, 'clubs');
       const clubData = {
         name: newClub.name.trim(),
@@ -144,12 +174,14 @@ export default function ClubsTab({
 
       const docRef = await addDoc(clubsRef, clubData);
 
+      // 4. Opret Klub-Admin brugerprofil i Firestore koblet til Firebase Auth UID
       let adminCreated = false;
-      if (hasContactInput && createAsClubAdmin) {
-        await addDoc(collection(db, 'users'), {
+      if (shouldCreateAdminLogin && createdAuthUser) {
+        await setDoc(doc(db, 'users', createdAuthUser.uid), {
+          authUid: createdAuthUser.uid,
           name: primaryContact.name.trim(),
           fullName: primaryContact.name.trim(),
-          email: primaryContact.email.trim(),
+          email: cleanContactEmail,
           phone: primaryContact.phone.trim(),
           title:
             primaryContact.role.trim() ||
@@ -174,8 +206,8 @@ export default function ClubsTab({
         text: adminCreated
           ? tx(
               lang,
-              `Klubben "${newClub.name}" og Klub-Admin "${primaryContact.name}" blev oprettet.`,
-              `Club "${newClub.name}" and Club Admin "${primaryContact.name}" were created.`
+              `Klubben "${newClub.name}" og login for Klub-Admin (${cleanContactEmail}) blev oprettet.`,
+              `Club "${newClub.name}" and login for Club Admin (${cleanContactEmail}) were created.`
             )
           : tx(
               lang,
@@ -187,19 +219,43 @@ export default function ClubsTab({
       setNewClub(EMPTY_CLUB_FORM);
       setPrimaryContact(EMPTY_PRIMARY_CONTACT);
       setCreateAsClubAdmin(true);
+      setAdminPassword('');
+      setShowAdminPassword(false);
       setLogoFile(null);
       setLogoPreview(null);
       onCloseCreatePanel();
       await onRefreshData();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error creating club:', error);
+      let errorText = tx(
+        lang,
+        'Der skete en fejl. Kunne ikke oprette klubben.',
+        'Error. Could not create club.'
+      );
+
+      if (error?.code === 'auth/email-already-in-use') {
+        errorText = tx(
+          lang,
+          'Denne email findes allerede i Firebase Login. Brug en anden email til Klub-Administratoren.',
+          'This email is already registered in Firebase Auth. Please use another email for the Club Administrator.'
+        );
+      } else if (error?.code === 'auth/invalid-email') {
+        errorText = tx(
+          lang,
+          'Email-adressen på kontaktpersonen er ugyldig.',
+          'The contact person email address is invalid.'
+        );
+      } else if (error?.code === 'auth/weak-password') {
+        errorText = tx(
+          lang,
+          'Adgangskoden er for svag. Brug mindst 6 tegn.',
+          'The password is too weak. Use at least 6 characters.'
+        );
+      }
+
       onFeedback({
         type: 'error',
-        text: tx(
-          lang,
-          'Der skete en fejl. Kunne ikke oprette klubben.',
-          'Error. Could not create club.'
-        ),
+        text: errorText,
       });
     } finally {
       setIsSubmitting(false);
@@ -421,11 +477,54 @@ export default function ClubsTab({
                 <span className="text-xs font-bold text-neutral-800">
                   {tx(
                     lang,
-                    'Opret også automatisk kontaktpersonen som Klub-Administrator under klubben',
-                    'Also automatically create this contact as a Club Administrator'
+                    'Opret også automatisk kontaktpersonen som Klub-Administrator med login',
+                    'Also automatically create this contact as a Club Administrator with login'
                   )}
                 </span>
               </label>
+
+              {createAsClubAdmin && (
+                <div className="pt-2 border-t border-neutral-200 grid grid-cols-1 sm:grid-cols-2 items-end gap-3">
+                  <div>
+                    <label className={UI_CLASSES.label}>
+                      {tx(
+                        lang,
+                        'Midlertidig Adgangskode til Login (min. 6 tegn)',
+                        'Temporary Login Password (min. 6 chars)'
+                      )}
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={showAdminPassword ? 'text' : 'password'}
+                        className={`${UI_CLASSES.input} pl-8 pr-8`}
+                        placeholder={tx(lang, 'F.eks. Test1234', 'e.g. Test1234')}
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPassword((prev) => !prev)}
+                        aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                      >
+                        {showAdminPassword ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-neutral-500">
+                    {tx(
+                      lang,
+                      'Opretter en rigtig Firebase Auth-konto, så Klub-Administratoren straks kan logge ind på /login.',
+                      'Creates a real Firebase Auth account so the Club Administrator can log in immediately.'
+                    )}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-neutral-100">

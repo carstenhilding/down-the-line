@@ -29,8 +29,7 @@ import { UserRole, DTLUser, SubscriptionLevel } from '@/lib/server/data';
 import { useLanguage } from './LanguageContext';
 import { useUser } from './UserContext';
 import UserProfileModal from './UserProfileModal';
-import { auth } from '@/firebase/config';
-import { signOut } from 'firebase/auth';
+import { signOutUser } from '@/firebase/auth';
 
 // --- ÉN GLOBAL SPACING-REGEL FOR PROFIL-DROPDOWN ---
 const DROPDOWN_SPACING = {
@@ -78,7 +77,6 @@ const modules = [
 
 export default function SecureLayoutClient({
   children,
-  user: initialUser,
   dict,
   lang,
   initialPathname,
@@ -88,7 +86,7 @@ export default function SecureLayoutClient({
   const searchParams = useSearchParams();
   const langContext = useLanguage();
 
-  const { user, setUser } = useUser();
+  const { user, baseUser, isAuthLoading, setUser } = useUser();
 
   const language = langContext?.language ?? lang;
   const setLanguage = langContext?.setLanguage ?? (() => console.warn('setLanguage not available'));
@@ -102,14 +100,14 @@ export default function SecureLayoutClient({
   const profileRef = useRef<HTMLDivElement>(null);
 
   const isDtlEmployee =
-    initialUser.isDTLStaff ||
-    initialUser.isOwner ||
-    initialUser.role === UserRole.DTLOwner ||
-    initialUser.role === UserRole.Developer ||
-    initialUser.role === UserRole.Tester;
+    baseUser.isDTLStaff ||
+    baseUser.isOwner ||
+    baseUser.role === UserRole.DTLOwner ||
+    baseUser.role === UserRole.Developer ||
+    baseUser.role === UserRole.Tester;
 
   const isSimulated =
-    user.role !== initialUser.role || user.subscriptionLevel !== initialUser.subscriptionLevel;
+    user.role !== baseUser.role || user.subscriptionLevel !== baseUser.subscriptionLevel;
 
   // --- ADGANGSKONTROL LOGIK ---
   const checkAccess = (role: UserRole, moduleKey: string) => {
@@ -207,8 +205,8 @@ export default function SecureLayoutClient({
   const handleResetSimulation = () => {
     setUser({
       ...user,
-      role: initialUser.role,
-      subscriptionLevel: initialUser.subscriptionLevel,
+      role: baseUser.role,
+      subscriptionLevel: baseUser.subscriptionLevel,
     });
   };
 
@@ -257,7 +255,7 @@ export default function SecureLayoutClient({
 
   const handleLogout = async () => {
     try {
-      await signOut(auth);
+      await signOutUser();
       setIsProfileOpen(false);
       router.push(`/${language}/login`);
     } catch (error) {
@@ -280,6 +278,20 @@ export default function SecureLayoutClient({
       setIsSidebarOpen(false);
     }
   }, [cleanCurrentRoute]);
+
+  // Vent kort til den rigtige indloggede bruger er indlæst fra Firebase Auth
+  if (isAuthLoading) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-[#F8FAFC] p-4">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="h-8 w-8 rounded-full border-2 border-neutral-200 border-t-orange-500 animate-spin" />
+          <p className="text-[10px] font-black uppercase tracking-wider text-neutral-500">
+            {lang === 'en' ? 'Loading workspace...' : 'Indlæser arbejdsrum...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   const subGroups = [
     { title: lang === 'en' ? 'Coach (Private)' : 'Træner (Privat)', levels: ['Starter', 'Advance', 'Expert'] },
@@ -443,7 +455,7 @@ export default function SecureLayoutClient({
 
             {isProfileOpen && (
               <div className="absolute right-0 mt-2 w-[92vw] sm:w-[360px] bg-white rounded-xl shadow-2xl border border-neutral-200 z-[70] overflow-hidden font-sans">
-                {/* 1. MØRK PROFIL-HEADER (1-til-1 med Adressekort & Ejer-kort) */}
+                {/* 1. MØRK PROFIL-HEADER */}
                 <div className={`bg-neutral-950 text-white border-b border-neutral-800 ${DROPDOWN_SPACING.section}`}>
                   <div className="flex items-center gap-3">
                     <div className="w-10 h-10 rounded-lg bg-neutral-900 border border-neutral-700 overflow-hidden flex items-center justify-center shrink-0">
@@ -462,7 +474,7 @@ export default function SecureLayoutClient({
                         {user.name}
                       </p>
                       <p className="text-[10px] text-neutral-400 truncate">
-                        {isDtlEmployee ? 'Down The Line' : user.clubName ?? (lang === 'da' ? 'Ukendt Klub' : 'Unknown Club')}
+                        {isDtlEmployee ? 'Down The Line' : user.clubName || (lang === 'da' ? 'Ukendt Klub' : 'Unknown Club')}
                       </p>
                       <div className="flex flex-wrap items-center gap-1 mt-1.5">
                         <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500 text-white">
@@ -481,7 +493,7 @@ export default function SecureLayoutClient({
                   </div>
                 </div>
 
-                {/* 2. INDHOLD (SCROLLBART HVIS DEV TOOLS ER ÅBEN) */}
+                {/* 2. INDHOLD */}
                 <div className="max-h-[68vh] overflow-y-auto custom-scrollbar divide-y divide-neutral-100">
                   {/* Indstillinger / Min Profil */}
                   <div className={DROPDOWN_SPACING.compact}>
@@ -510,7 +522,7 @@ export default function SecureLayoutClient({
                     </button>
                   </div>
 
-                  {/* Sprogskifter (Kompakt pill-bar 1-til-1 med Drill Catalog / Super Admin) */}
+                  {/* Sprogskifter */}
                   <div className={`flex items-center justify-between gap-2 ${DROPDOWN_SPACING.section}`}>
                     <div className="flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-wider text-neutral-500">
                       <Globe className="w-3.5 h-3.5 text-neutral-400" />
@@ -542,7 +554,7 @@ export default function SecureLayoutClient({
                     </div>
                   </div>
 
-                  {/* DEVELOPER TOOLS (Sammenklappelig med 2 faner — ren og kompakt) */}
+                  {/* DEVELOPER TOOLS (Kun for rigtige DTL-ansatte) */}
                   {isDtlEmployee && (
                     <div className="bg-white">
                       <button
@@ -572,7 +584,6 @@ export default function SecureLayoutClient({
 
                       {isDevToolsOpen && (
                         <div className={`border-t border-neutral-100 bg-neutral-50/70 ${DROPDOWN_SPACING.section} ${DROPDOWN_SPACING.stack}`}>
-                          {/* Pill-faner + Nulstil */}
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex bg-neutral-200/70 rounded-md p-0.5 gap-0.5 flex-1">
                               <button
@@ -612,7 +623,6 @@ export default function SecureLayoutClient({
                             )}
                           </div>
 
-                          {/* Fane 1: Abonnementer */}
                           {devToolsTab === 'subscription' && (
                             <div className={DROPDOWN_SPACING.stack}>
                               {subGroups.map((group, idx) => (
@@ -644,7 +654,6 @@ export default function SecureLayoutClient({
                             </div>
                           )}
 
-                          {/* Fane 2: Roller */}
                           {devToolsTab === 'roles' && (
                             <div className={`max-h-60 overflow-y-auto custom-scrollbar pr-0.5 ${DROPDOWN_SPACING.stack}`}>
                               {roleGroups.map((group, idx) => (
@@ -683,7 +692,7 @@ export default function SecureLayoutClient({
                   )}
                 </div>
 
-                {/* 3. FOOTER: LOG UD (Sort primærknap med orange ikon) */}
+                {/* 3. FOOTER: LOG UD */}
                 <div className={`border-t border-neutral-200 bg-neutral-50 ${DROPDOWN_SPACING.compact}`}>
                   <button
                     type="button"
@@ -711,7 +720,7 @@ export default function SecureLayoutClient({
         <main className="flex-1 overflow-y-auto p-0">{children}</main>
       </div>
 
-      {/* Brugerens eget adressekort (kan rette egne data & foto – adgange er 100 % låst) */}
+      {/* Brugerens eget adressekort */}
       <UserProfileModal
         isOpen={isProfileModalOpen}
         onClose={() => setIsProfileModalOpen(false)}

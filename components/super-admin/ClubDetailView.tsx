@@ -16,6 +16,9 @@ import {
   Star,
   Trash2,
   UserCheck,
+  KeyRound,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import {
   UserRole,
@@ -25,10 +28,12 @@ import {
   DTLUser,
 } from '@/lib/server/data';
 import { db } from '@/firebase/config';
+import { createAuthUserAsAdmin } from '@/firebase/auth';
 import {
   collection,
   addDoc,
   doc,
+  setDoc,
   updateDoc,
   writeBatch,
   serverTimestamp,
@@ -132,6 +137,8 @@ export default function ClubDetailView({
   const [contacts, setContacts] = useState<DTLClubContact[]>(() => club.contacts || []);
   const [isAddContactOpen, setIsAddContactOpen] = useState(false);
   const [newContact, setNewContact] = useState(EMPTY_CONTACT_FORM);
+  const [contactAdminPassword, setContactAdminPassword] = useState('');
+  const [showContactAdminPassword, setShowContactAdminPassword] = useState(false);
 
   useEffect(() => {
     setContacts(club.contacts || []);
@@ -157,10 +164,33 @@ export default function ClubDetailView({
 
   // Klub-bruger states
   const [newUser, setNewUser] = useState(EMPTY_USER_FORM);
+  const [userPassword, setUserPassword] = useState('');
+  const [showUserPassword, setShowUserPassword] = useState(false);
   const [userPhotoFile, setUserPhotoFile] = useState<File | null>(null);
   const [userPhotoPreview, setUserPhotoPreview] = useState<string | null>(null);
   const [showAddressFields, setShowAddressFields] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const getAuthErrorText = (error: any, fallbackDa: string, fallbackEn: string) => {
+    if (error?.code === 'auth/email-already-in-use') {
+      return tx(
+        lang,
+        'Denne email findes allerede i Firebase Login. Brug en anden email.',
+        'This email is already registered in Firebase Auth. Please use another email.'
+      );
+    }
+    if (error?.code === 'auth/invalid-email') {
+      return tx(lang, 'Email-adressen er ugyldig.', 'The email address is invalid.');
+    }
+    if (error?.code === 'auth/weak-password') {
+      return tx(
+        lang,
+        'Adgangskoden er for svag. Brug mindst 6 tegn.',
+        'The password is too weak. Use at least 6 characters.'
+      );
+    }
+    return tx(lang, fallbackDa, fallbackEn);
+  };
 
   // --- KONTAKTPERSONER HANDLERS ---
   const handleAddContact = async () => {
@@ -176,10 +206,33 @@ export default function ClubDetailView({
       return;
     }
 
+    if (newContact.alsoCreateAdmin && contactAdminPassword.trim().length < 6) {
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Adgangskoden til Klub-Administratoren skal være mindst 6 tegn.',
+          'The Club Administrator password must be at least 6 characters.'
+        ),
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     onFeedback(null);
 
     try {
+      const cleanEmail = newContact.email.trim().toLowerCase();
+
+      // 1. Opret Firebase Auth login først hvis kontaktpersonen også skal være Klub-Admin
+      let createdAuthUser: { uid: string; email: string } | null = null;
+      if (newContact.alsoCreateAdmin) {
+        createdAuthUser = await createAuthUserAsAdmin(
+          cleanEmail,
+          contactAdminPassword.trim()
+        );
+      }
+
       const makePrimary = contacts.length === 0 || newContact.isPrimary;
       const entry: DTLClubContact = {
         id: `contact_${Date.now()}`,
@@ -187,7 +240,7 @@ export default function ClubDetailView({
         role:
           newContact.role.trim() ||
           tx(lang, 'Kontaktperson', 'Contact Person'),
-        email: newContact.email.trim(),
+        email: cleanEmail,
         phone: newContact.phone.trim(),
         isPrimary: makePrimary,
       };
@@ -200,11 +253,12 @@ export default function ClubDetailView({
       await updateDoc(doc(db, 'clubs', club.id), { contacts: updatedContacts });
       setContacts(updatedContacts);
 
-      if (newContact.alsoCreateAdmin) {
-        await addDoc(collection(db, 'users'), {
+      if (newContact.alsoCreateAdmin && createdAuthUser) {
+        await setDoc(doc(db, 'users', createdAuthUser.uid), {
+          authUid: createdAuthUser.uid,
           name: entry.name,
           fullName: entry.name,
-          email: entry.email,
+          email: cleanEmail,
           phone: entry.phone || '',
           title: entry.role,
           role: UserRole.ClubAdmin,
@@ -226,8 +280,8 @@ export default function ClubDetailView({
         text: newContact.alsoCreateAdmin
           ? tx(
               lang,
-              `Kontaktperson "${entry.name}" blev tilføjet og oprettet som Klub-Administrator.`,
-              `Contact "${entry.name}" was added and created as Club Administrator.`
+              `Kontaktperson "${entry.name}" blev tilføjet og oprettet som Klub-Admin med login (${cleanEmail}).`,
+              `Contact "${entry.name}" was added and created as Club Admin with login (${cleanEmail}).`
             )
           : tx(
               lang,
@@ -237,14 +291,16 @@ export default function ClubDetailView({
       });
 
       setNewContact(EMPTY_CONTACT_FORM);
+      setContactAdminPassword('');
+      setShowContactAdminPassword(false);
       setIsAddContactOpen(false);
       await onRefreshData();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error adding club contact:', error);
       onFeedback({
         type: 'error',
-        text: tx(
-          lang,
+        text: getAuthErrorText(
+          error,
           'Kunne ikke gemme kontaktpersonen.',
           'Could not save contact person.'
         ),
@@ -517,20 +573,42 @@ export default function ClubDetailView({
       return;
     }
 
+    if (userPassword.trim().length < 6) {
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Adgangskoden skal være mindst 6 tegn.',
+          'Password must be at least 6 characters.'
+        ),
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     onFeedback(null);
 
     try {
+      const cleanEmail = newUser.email.trim().toLowerCase();
+
+      // 1. Opret rigtigt Firebase Auth login (uden at logge Super Admin ud)
+      const createdAuthUser = await createAuthUserAsAdmin(
+        cleanEmail,
+        userPassword.trim()
+      );
+
+      // 2. Upload evt. profilbillede
       let uploadedPhotoUrl = '';
       if (userPhotoFile) {
         uploadedPhotoUrl = await uploadUserPhoto(userPhotoFile);
       }
 
-      const usersRef = collection(db, 'users');
-      await addDoc(usersRef, {
+      // 3. Gem brugerprofilen i Firestore under samme UID
+      await setDoc(doc(db, 'users', createdAuthUser.uid), {
+        authUid: createdAuthUser.uid,
         name: newUser.name.trim(),
         fullName: newUser.name.trim(),
-        email: newUser.email.trim(),
+        email: cleanEmail,
         title: newUser.title.trim(),
         role: newUser.primaryRole,
         secondaryRoles: newUser.secondaryRoles,
@@ -554,21 +632,23 @@ export default function ClubDetailView({
         type: 'success',
         text: tx(
           lang,
-          `Brugeren "${newUser.name}" blev oprettet under klubben.`,
-          `User "${newUser.name}" was created under the club.`
+          `Brugeren "${newUser.name}" blev oprettet med login (${cleanEmail}).`,
+          `User "${newUser.name}" was created with login (${cleanEmail}).`
         ),
       });
       setNewUser(EMPTY_USER_FORM);
+      setUserPassword('');
+      setShowUserPassword(false);
       setUserPhotoFile(null);
       setUserPhotoPreview(null);
       setShowAddressFields(false);
       await onRefreshData();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error creating club user:', error);
       onFeedback({
         type: 'error',
-        text: tx(
-          lang,
+        text: getAuthErrorText(
+          error,
           'Der skete en fejl. Kunne ikke oprette brugeren.',
           'Error. Could not create user.'
         ),
@@ -722,6 +802,51 @@ export default function ClubDetailView({
               </div>
             </div>
 
+            {newContact.alsoCreateAdmin && (
+              <div
+                className={`pt-2 border-t border-neutral-200 grid grid-cols-1 sm:grid-cols-2 items-end ${GLOBAL_SPACING.grid}`}
+              >
+                <div>
+                  <label className={UI_CLASSES.label}>
+                    {tx(
+                      lang,
+                      'Adgangskode til Login * (min. 6 tegn)',
+                      'Login Password * (min. 6 chars)'
+                    )}
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type={showContactAdminPassword ? 'text' : 'password'}
+                      className={`${UI_CLASSES.input} pl-8 pr-8`}
+                      placeholder={tx(lang, 'F.eks. Test1234', 'e.g. Test1234')}
+                      value={contactAdminPassword}
+                      onChange={(e) => setContactAdminPassword(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowContactAdminPassword((prev) => !prev)}
+                      aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                    >
+                      {showContactAdminPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] text-neutral-500">
+                  {tx(
+                    lang,
+                    'Opretter en rigtig Firebase Auth-konto, så personen straks kan logge ind.',
+                    'Creates a real Firebase Auth account so the person can log in right away.'
+                  )}
+                </p>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
               <div className="flex flex-wrap items-center gap-4">
                 <label className="inline-flex items-center gap-2 cursor-pointer">
@@ -748,7 +873,7 @@ export default function ClubDetailView({
                     className="w-3.5 h-3.5 accent-orange-500 rounded cursor-pointer"
                   />
                   <span className="text-xs font-bold text-neutral-800">
-                    {tx(lang, 'Opret også som Klub-Admin', 'Also create as Club Admin')}
+                    {tx(lang, 'Opret også som Klub-Admin med login', 'Also create as Club Admin with login')}
                   </span>
                 </label>
               </div>
@@ -1299,7 +1424,7 @@ export default function ClubDetailView({
 
         <div className={`border-b border-neutral-100 bg-white space-y-3 ${GLOBAL_SPACING.card}`}>
           <div
-            className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 items-end ${GLOBAL_SPACING.grid}`}
+            className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 items-end ${GLOBAL_SPACING.grid}`}
           >
             <div>
               <label className={UI_CLASSES.label}>{tx(lang, 'Navn *', 'Name *')}</label>
@@ -1339,6 +1464,33 @@ export default function ClubDetailView({
                 ))}
               </select>
             </div>
+            <div>
+              <label className={UI_CLASSES.label}>
+                {tx(lang, 'Adgangskode *', 'Password *')}
+              </label>
+              <div className="relative">
+                <KeyRound className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type={showUserPassword ? 'text' : 'password'}
+                  className={`${UI_CLASSES.input} pl-8 pr-8`}
+                  placeholder={tx(lang, 'Min. 6 tegn', 'Min. 6 chars')}
+                  value={userPassword}
+                  onChange={(e) => setUserPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowUserPassword((prev) => !prev)}
+                  aria-label={tx(lang, 'Vis/skjul adgangskode', 'Show/hide password')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-900 cursor-pointer"
+                >
+                  {showUserPassword ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
             <button
               type="button"
               onClick={handleCreateClubUser}
@@ -1346,7 +1498,9 @@ export default function ClubDetailView({
               className="bg-black hover:bg-neutral-900 text-white text-[10px] font-black uppercase tracking-wider py-2 px-3 rounded-md transition-colors w-full flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3 h-3 text-orange-500" strokeWidth={3} />
-              {tx(lang, 'Opret Bruger', 'Create User')}
+              {isSubmitting
+                ? tx(lang, 'Opretter...', 'Creating...')
+                : tx(lang, 'Opret Bruger', 'Create User')}
             </button>
           </div>
 
