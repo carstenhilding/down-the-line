@@ -97,6 +97,7 @@ export default function SecureLayoutClient({
   const [devToolsTab, setDevToolsTab] = useState<'subscription' | 'roles'>('subscription');
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const profileRef = useRef<HTMLDivElement>(null);
 
   const isDtlEmployee =
@@ -253,15 +254,33 @@ export default function SecureLayoutClient({
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await signOutUser();
-      setIsProfileOpen(false);
-      router.push(`/${language}/login`);
-    } catch (error) {
-      console.error('Error signing out:', error);
-    }
+  const handleLogout = () => {
+    setIsProfileOpen(false);
+    setIsLoggingOut(true);
   };
+
+  // Lukker undersider rent ned først, og logger derefter ud af Firebase Auth
+  useEffect(() => {
+    if (!isLoggingOut) return;
+
+    let isCancelled = false;
+    const performLogout = async () => {
+      try {
+        await signOutUser();
+      } catch (error) {
+        console.error('Error signing out:', error);
+      } finally {
+        if (!isCancelled) {
+          window.location.replace(`/${language}/login`);
+        }
+      }
+    };
+
+    performLogout();
+    return () => {
+      isCancelled = true;
+    };
+  }, [isLoggingOut, language]);
 
   const currentLangSegment = language ? `/${language}` : pathname.startsWith('/da/') ? '/da' : '/en';
   const currentRoute = pathname.replace(currentLangSegment, '').replace('//', '/');
@@ -279,14 +298,20 @@ export default function SecureLayoutClient({
     }
   }, [cleanCurrentRoute]);
 
-  // Vent kort til den rigtige indloggede bruger er indlæst fra Firebase Auth
-  if (isAuthLoading) {
+  // Vent kort til den rigtige indloggede bruger er indlæst fra Firebase Auth, eller mens vi logger ud
+  if (isAuthLoading || isLoggingOut) {
     return (
       <div className="flex h-screen w-full items-center justify-center bg-[#F8FAFC] p-4">
         <div className="flex flex-col items-center gap-3 text-center">
           <div className="h-8 w-8 rounded-full border-2 border-neutral-200 border-t-orange-500 animate-spin" />
           <p className="text-[10px] font-black uppercase tracking-wider text-neutral-500">
-            {lang === 'en' ? 'Loading workspace...' : 'Indlæser arbejdsrum...'}
+            {isLoggingOut
+              ? lang === 'en'
+                ? 'Signing out...'
+                : 'Logger ud...'
+              : lang === 'en'
+              ? 'Loading workspace...'
+              : 'Indlæser arbejdsrum...'}
           </p>
         </div>
       </div>

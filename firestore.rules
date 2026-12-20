@@ -1,0 +1,339 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // HJÆLPEFUNKTIONER (LOGIN, ROLLER & DTL-RETTIGHEDER)
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function authEmail() {
+      return isSignedIn() && request.auth.token.email != null
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(userPath());
+    }
+
+    function userDoc() {
+      return get(userPath()).data;
+    }
+
+    function myRole() {
+      return hasUserDoc() ? userDoc().get('role', '') : '';
+    }
+
+    function myClubId() {
+      return hasUserDoc() ? userDoc().get('clubId', null) : null;
+    }
+
+    function myTeamId() {
+      return hasUserDoc() ? userDoc().get('teamId', null) : null;
+    }
+
+    function isDtlRole(role) {
+      return role in [
+        'dtl_owner',
+        'dtl_ceo',
+        'dtl_cfo',
+        'dtl_admin',
+        'developer',
+        'tester',
+        'dtl_support',
+        'dtl_sales',
+        'dtl_content',
+        'custom_role'
+      ];
+    }
+
+    function isOwner() {
+      return isSignedIn() && (
+        authEmail() == 'carstenhilding@gmail.com' ||
+        (hasUserDoc() && (
+          userDoc().get('role', '') == 'dtl_owner' ||
+          userDoc().get('isOwner', false) == true
+        ))
+      );
+    }
+
+    function isActiveUser() {
+      return isOwner() || (
+        hasUserDoc() &&
+        userDoc().get('isActive', true) != false
+      );
+    }
+
+    function isActiveDtlStaff() {
+      return isOwner() || (
+        isActiveUser() && (
+          userDoc().get('isDTLStaff', false) == true ||
+          isDtlRole(myRole())
+        )
+      );
+    }
+
+    // Standard-rettigheder pr. DTL-rolle (matcher dtlRolePresets i superAdminConfig.ts)
+    function roleHasDefaultPerm(role, perm) {
+      return (
+        role == 'dtl_owner' ||
+        (role == 'dtl_admin' && perm in [
+          'canManageClubs', 'canManageUsers', 'canViewFinances',
+          'canManageGlobalLibrary', 'canManageAICenter', 'canManageAPIGateway',
+          'canImpersonateUsers', 'canManageDTLStaff'
+        ]) ||
+        (role == 'dtl_ceo' && perm in [
+          'canManageClubs', 'canManageUsers', 'canViewFinances',
+          'canManageGlobalLibrary', 'canImpersonateUsers', 'canManageDTLStaff'
+        ]) ||
+        (role == 'dtl_cfo' && perm == 'canViewFinances') ||
+        (role == 'developer' && perm in [
+          'canManageClubs', 'canManageUsers', 'canManageGlobalLibrary',
+          'canManageAICenter', 'canManageAPIGateway', 'canImpersonateUsers'
+        ]) ||
+        (role == 'dtl_sales' && perm in ['canManageClubs', 'canViewFinances']) ||
+        (role == 'dtl_support' && perm in ['canManageUsers', 'canImpersonateUsers']) ||
+        (role == 'dtl_content' && perm == 'canManageGlobalLibrary') ||
+        (role == 'tester' && perm in ['canManageUsers', 'canManageGlobalLibrary', 'canImpersonateUsers'])
+      );
+    }
+
+    function hasDtlPerm(perm) {
+      return isOwner() || (
+        isActiveDtlStaff() && (
+          (hasUserDoc()
+            && 'customPermissions' in userDoc()
+            && userDoc().customPermissions is map
+            && perm in userDoc().customPermissions)
+          ? userDoc().customPermissions[perm] == true
+          : roleHasDefaultPerm(myRole(), perm)
+        )
+      );
+    }
+
+    // Klub-Admin / Klubejer låst 100 % til sin egen klub
+    function isClubAdminFor(clubId) {
+      return isActiveUser()
+        && clubId != null
+        && myClubId() == clubId
+        && myRole() in ['club_owner', 'club_admin'];
+    }
+
+    function isProtectedOwnerDoc(docId, data) {
+      return docId == 'owner-carsten-hilding'
+        || data.get('role', '') == 'dtl_owner'
+        || data.get('isOwner', false) == true;
+    }
+
+    function isTargetDtlData(data) {
+      return data.get('isDTLStaff', false) == true
+        || isDtlRole(data.get('role', ''));
+    }
+
+    function isClubInactive(clubId) {
+      return clubId != null
+        && exists(/databases/$(database)/documents/clubs/$(clubId))
+        && get(/databases/$(database)/documents/clubs/$(clubId)).data.get('isActive', true) == false;
+    }
+
+    // =========================================================================
+    // 1. CLUBS (Klubber)
+    // =========================================================================
+    match /clubs/{clubId} {
+      // DTL-stab kan læse alle klubber; klub-brugere kan kun læse deres egen klub
+      allow read: if isActiveDtlStaff()
+        || (isActiveUser() && myClubId() != null && myClubId() == clubId);
+
+      // Kun roller med canManageClubs må oprette klubber
+      allow create: if hasDtlPerm('canManageClubs');
+
+      // canManageClubs må opdatere hele klubben; CFO/økonomi må kun ændre abonnement
+      allow update: if hasDtlPerm('canManageClubs')
+        || (hasDtlPerm('canViewFinances')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscriptionLevel', 'updatedAt']));
+
+      // To-trins sletning: En klub kan kun slettes permanent, hvis den allerede er inaktiv
+      allow delete: if hasDtlPerm('canManageClubs')
+        && resource.data.get('isActive', true) == false;
+    }
+
+    // =========================================================================
+    // 2. TEAMS (Hold under klubber)
+    // =========================================================================
+    match /teams/{teamId} {
+      // DTL-stab kan læse alle hold; klub-brugere kun hold i deres egen klub
+      allow read: if isActiveDtlStaff()
+        || (isActiveUser() && myClubId() != null && resource.data.get('clubId', null) == myClubId());
+
+      // DTL-support/admin eller Klub-Admin for egen klub
+      allow create: if hasDtlPerm('canManageUsers')
+        || isClubAdminFor(request.resource.data.get('clubId', null));
+
+      // Hold kan ikke flyttes til en anden klub af en Klub-Admin
+      allow update: if hasDtlPerm('canManageUsers')
+        || (isClubAdminFor(resource.data.get('clubId', null))
+            && request.resource.data.get('clubId', null) == resource.data.get('clubId', null));
+
+      // Sletning tilladt for canManageUsers, egen Klub-Admin, eller ved permanent sletning af inaktiv klub
+      allow delete: if hasDtlPerm('canManageUsers')
+        || isClubAdminFor(resource.data.get('clubId', null))
+        || (hasDtlPerm('canManageClubs') && isClubInactive(resource.data.get('clubId', null)));
+    }
+
+    // =========================================================================
+    // 3. USERS (DTL-stab, Klub-brugere & Individuelle)
+    // =========================================================================
+    match /users/{userId} {
+      // Læsning:
+      // - Egen profil (via UID, authUid eller email — så login-opslag altid virker)
+      // - Aktiv DTL-stab
+      // - Medlemmer i samme klub (individuelle brugere har clubId == null og kan aldrig se hinanden)
+      allow read: if (isSignedIn() && (
+          userId == request.auth.uid ||
+          resource.data.get('authUid', '') == request.auth.uid ||
+          (authEmail() != '' && resource.data.get('email', '') == authEmail())
+        ))
+        || isActiveDtlStaff()
+        || (isActiveUser() && myClubId() != null && resource.data.get('clubId', null) == myClubId());
+
+      // Oprettelse:
+      // - DTL-stab kræver canManageDTLStaff (ny dtl_owner kun for Ejer)
+      // - Almindelige brugere: canManageUsers, Sales ved oprettelse af club_admin, eller Klub-Admin for egen klub
+      allow create: if isOwner()
+        || (isTargetDtlData(request.resource.data)
+            && !isProtectedOwnerDoc(userId, request.resource.data)
+            && hasDtlPerm('canManageDTLStaff'))
+        || (!isTargetDtlData(request.resource.data)
+            && !isProtectedOwnerDoc(userId, request.resource.data)
+            && (
+              hasDtlPerm('canManageUsers')
+              || (hasDtlPerm('canManageClubs')
+                  && request.resource.data.get('role', '') == 'club_admin'
+                  && request.resource.data.get('clubId', null) != null)
+              || isClubAdminFor(request.resource.data.get('clubId', null))
+            ));
+
+      // Opdatering:
+      // 1. Ejer må alt
+      // 2. Bruger må redigere egne sikre kontaktfelter (men ALDRIG rolle, klub, abonnement eller rettigheder)
+      // 3. DTL-stab redigeres kun med canManageDTLStaff (beskytter Ejer-kontoen)
+      // 4. Øvrige brugere: canManageUsers, abonnements-skift (canViewFinances/canManageClubs) eller egen Klub-Admin
+      allow update: if isOwner()
+        || (isActiveUser()
+            && (userId == request.auth.uid || resource.data.get('authUid', '') == request.auth.uid)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'name', 'fullName', 'phone', 'birthDate',
+              'address', 'postalCode', 'city', 'country',
+              'photoUrl', 'emergencyContactName', 'emergencyContactPhone', 'updatedAt'
+            ]))
+        || (!isProtectedOwnerDoc(userId, resource.data)
+            && !isProtectedOwnerDoc(userId, request.resource.data)
+            && (
+              (isTargetDtlData(resource.data) && hasDtlPerm('canManageDTLStaff'))
+              || (!isTargetDtlData(resource.data)
+                  && !isTargetDtlData(request.resource.data)
+                  && (
+                    hasDtlPerm('canManageUsers')
+                    || ((hasDtlPerm('canViewFinances') || hasDtlPerm('canManageClubs'))
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscriptionLevel', 'updatedAt']))
+                    || (isClubAdminFor(resource.data.get('clubId', null))
+                        && request.resource.data.get('clubId', null) == resource.data.get('clubId', null)
+                        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                          'isOwner', 'isDTLStaff', 'customPermissions', 'subscriptionLevel', 'clubId', 'clubName', 'adminNotes'
+                        ]))
+                  ))
+            ));
+
+      // Permanent sletning (Ejer kan ALDRIG slettes):
+      allow delete: if !isProtectedOwnerDoc(userId, resource.data) && (
+        isOwner()
+        || (isTargetDtlData(resource.data) && hasDtlPerm('canManageDTLStaff'))
+        || (!isTargetDtlData(resource.data) && (
+          hasDtlPerm('canManageUsers')
+          || (hasDtlPerm('canManageClubs') && isClubInactive(resource.data.get('clubId', null)))
+        ))
+      );
+    }
+
+    // =========================================================================
+    // 4. DRILLS (Øvelseskatalog: Global, Club, Team, Personal)
+    // =========================================================================
+    match /drills/{drillId} {
+      allow read: if isActiveDtlStaff()
+        || (isActiveUser() && (
+          resource.data.get('accessLevel', '') == 'Global'
+          || (resource.data.get('accessLevel', '') == 'Club'
+              && myClubId() != null
+              && resource.data.get('clubId', null) == myClubId())
+          || (resource.data.get('accessLevel', '') == 'Team'
+              && ((myTeamId() != null && resource.data.get('teamId', null) == myTeamId())
+                  || (myClubId() != null && resource.data.get('clubId', null) == myClubId())))
+          || (resource.data.get('accessLevel', '') == 'Personal'
+              && resource.data.get('authorId', '') == request.auth.uid)
+        ));
+
+      allow create: if (request.resource.data.get('accessLevel', '') == 'Global'
+            && hasDtlPerm('canManageGlobalLibrary'))
+        || (request.resource.data.get('accessLevel', '') == 'Club'
+            && (isActiveDtlStaff()
+                || (isActiveUser() && myClubId() != null && request.resource.data.get('clubId', null) == myClubId())))
+        || (request.resource.data.get('accessLevel', '') == 'Team'
+            && (isActiveDtlStaff()
+                || (isActiveUser() && (
+                  (myClubId() != null && request.resource.data.get('clubId', null) == myClubId())
+                  || (myTeamId() != null && request.resource.data.get('teamId', null) == myTeamId())
+                ))))
+        || (request.resource.data.get('accessLevel', '') == 'Personal'
+            && isActiveUser()
+            && request.resource.data.get('authorId', '') == request.auth.uid);
+
+      allow update, delete: if (resource.data.get('accessLevel', '') == 'Global'
+            && hasDtlPerm('canManageGlobalLibrary'))
+        || (resource.data.get('accessLevel', '') != 'Global' && (
+          isActiveDtlStaff()
+          || (isActiveUser() && resource.data.get('authorId', '') == request.auth.uid)
+          || (resource.data.get('accessLevel', '') in ['Club', 'Team']
+              && isClubAdminFor(resource.data.get('clubId', null)))
+        ));
+    }
+
+    // =========================================================================
+    // 5. SESSIONS & USER-DASHBOARDS (Midlertidig ejer-lås indtil de bygges forfra)
+    // =========================================================================
+    match /sessions/{sessionId} {
+      allow read, update, delete: if isActiveDtlStaff()
+        || (isActiveUser() && resource.data.get('userId', '') == request.auth.uid);
+      allow create: if isActiveDtlStaff()
+        || (isActiveUser() && request.resource.data.get('userId', '') == request.auth.uid);
+    }
+
+    match /user-dashboards/{dashboardId} {
+      allow read, update, delete: if isActiveDtlStaff()
+        || (isActiveUser() && (
+          dashboardId == request.auth.uid ||
+          resource.data.get('userId', '') == request.auth.uid
+        ));
+      allow create: if isActiveDtlStaff()
+        || (isActiveUser() && (
+          dashboardId == request.auth.uid ||
+          request.resource.data.get('userId', '') == request.auth.uid
+        ));
+    }
+
+    // =========================================================================
+    // 6. STANDARDLÅS: ALT ANDET AFVISES
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
