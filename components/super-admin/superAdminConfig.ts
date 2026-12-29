@@ -5,6 +5,11 @@ import {
   DTLUser,
   DTLStaffPermissions,
   FULL_OWNER_PERMISSIONS,
+  DTLModuleKey,
+  DTLModuleAccessMap,
+  DTLBillingInfo,
+  BillingCurrency,
+  PaymentStatus,
 } from '@/lib/server/data';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 
@@ -420,6 +425,358 @@ export const permissionLabels: {
   },
 ];
 
+// --- MODUL-KATALOG & STANDARDPAKKER (ØKONOMI & TILKØB) ---
+export interface DTLModuleMeta {
+  key: DTLModuleKey;
+  labelDa: string;
+  labelEn: string;
+  descDa: string;
+  descEn: string;
+}
+
+export const DTL_MODULES_CATALOG: DTLModuleMeta[] = [
+  {
+    key: 'the_turf',
+    labelDa: 'The Turf (Session Planner & Øvelser)',
+    labelEn: 'The Turf (Session Planner & Drills)',
+    descDa: 'Træningsplanlægning, periodisering og øvelsesbibliotek',
+    descEn: 'Session planning, periodization, and drill library',
+  },
+  {
+    key: 'dtl_studio',
+    labelDa: 'DTL Studio (Taktik & 3D)',
+    labelEn: 'DTL Studio (Tactics & 3D)',
+    descDa: 'Tegneværktøj, animationer og 3D-visualisering',
+    descEn: 'Tactical drawing board, animations, and 3D visualization',
+  },
+  {
+    key: 'infinite_canvas',
+    labelDa: 'The Infinite Canvas',
+    labelEn: 'The Infinite Canvas',
+    descDa: 'Frit taktisk overblik og dynamisk dashboard',
+    descEn: 'Free-form tactical board and dynamic dashboard',
+  },
+  {
+    key: 'player_data',
+    labelDa: 'Spillerdata & Readiness',
+    labelEn: 'Player Data & Readiness',
+    descDa: 'Belastning, wellness, fremmøde og skadesoverblik',
+    descEn: 'Load tracking, wellness, attendance, and injury overview',
+  },
+  {
+    key: 'idp',
+    labelDa: 'IDP (Individuelle Udviklingsplaner)',
+    labelEn: 'IDP (Individual Development Plans)',
+    descDa: 'Mål, spillersamtaler og individuel udviklingshistorik',
+    descEn: 'Goals, player reviews, and individual development history',
+  },
+  {
+    key: 'video',
+    labelDa: 'Videoanalyse',
+    labelEn: 'Video Analysis',
+    descDa: 'Kamptagging, klip og feedback til spillere',
+    descEn: 'Match tagging, video clips, and player feedback',
+  },
+  {
+    key: 'scouting',
+    labelDa: 'Scouting & Rekruttering',
+    labelEn: 'Scouting & Recruitment',
+    descDa: 'Spillerrapporter, shortlist og talentovervågning',
+    descEn: 'Scouting reports, shortlists, and talent tracking',
+  },
+  {
+    key: 'gps_ecosystem',
+    labelDa: 'GPS & Økosystem-integrationer',
+    labelEn: 'GPS & Ecosystem Integrations',
+    descDa: 'Catapult, Next11, Veo, Wyscout og XML/CSV-import',
+    descEn: 'Catapult, Next11, Veo, Wyscout, and XML/CSV import',
+  },
+  {
+    key: 'ai_assistant',
+    labelDa: 'AI Assistent & Auto-tagging',
+    labelEn: 'AI Assistant & Auto-Tagging',
+    descDa: 'AI-forslag til pas, risikoprognoser og taktisk støtte',
+    descEn: 'AI session suggestions, risk forecasting, and tactical aid',
+  },
+];
+
+export const SUBSCRIPTION_DEFAULT_MODULES: Record<SubscriptionLevel, DTLModuleKey[]> = {
+  Starter: ['the_turf'],
+  Advance: ['the_turf', 'dtl_studio', 'player_data'],
+  Expert: ['the_turf', 'dtl_studio', 'infinite_canvas', 'player_data', 'idp', 'ai_assistant'],
+  Essential: ['the_turf'],
+  Growth: ['the_turf', 'dtl_studio', 'player_data'],
+  Complete: ['the_turf', 'dtl_studio', 'infinite_canvas', 'player_data', 'idp'],
+  Performance: ['the_turf', 'dtl_studio', 'infinite_canvas', 'player_data', 'idp', 'video', 'scouting'],
+  Elite: [
+    'the_turf',
+    'dtl_studio',
+    'infinite_canvas',
+    'player_data',
+    'idp',
+    'video',
+    'scouting',
+    'ai_assistant',
+  ],
+  Enterprise: [
+    'the_turf',
+    'dtl_studio',
+    'infinite_canvas',
+    'player_data',
+    'idp',
+    'video',
+    'scouting',
+    'gps_ecosystem',
+    'ai_assistant',
+  ],
+  Federation: [
+    'the_turf',
+    'dtl_studio',
+    'infinite_canvas',
+    'player_data',
+    'idp',
+    'video',
+    'scouting',
+    'gps_ecosystem',
+    'ai_assistant',
+  ],
+};
+
+export const isModuleIncludedInPlan = (
+  level: SubscriptionLevel,
+  moduleKey: DTLModuleKey
+): boolean => {
+  const list = SUBSCRIPTION_DEFAULT_MODULES[level] || [];
+  return list.includes(moduleKey);
+};
+
+export const createDefaultBillingInfo = (fallbackCreatedAt?: any): DTLBillingInfo => {
+  const startDate = toDateInputValue(fallbackCreatedAt) || toDateInputValue(Date.now());
+  return {
+    arrangement: 'paid',
+    paymentStatus: 'pending',
+    currency: 'DKK',
+    billingInterval: 'monthly',
+    basePrice: 0,
+    discountType: 'none',
+    discountValue: 0,
+    discountReason: '',
+    freeReason: '',
+    freeUntilDate: '',
+    customerSince: startDate,
+    nextBillingDate: '',
+    lastPaymentDate: '',
+    billingNotes: '',
+    payments: [],
+  };
+};
+
+export const parseAnyDateMs = (value: any): number | null => {
+  if (!value) return null;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  if (typeof value?.toDate === 'function') {
+    return value.toDate().getTime();
+  }
+  if (typeof value?.seconds === 'number') {
+    return value.seconds * 1000;
+  }
+  return null;
+};
+
+export const toDateInputValue = (value: any): string => {
+  const ms = parseAnyDateMs(value);
+  if (!ms) return '';
+  const d = new Date(ms);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+};
+
+export const calculateCustomerTenure = (
+  customerSince?: string,
+  fallbackCreatedAt?: any,
+  lang: string = 'da'
+): { label: string; sinceDateLabel: string } => {
+  const ms = parseAnyDateMs(customerSince) ?? parseAnyDateMs(fallbackCreatedAt);
+  if (!ms) {
+    return {
+      label: tx(lang, 'Ikke angivet', 'Not set'),
+      sinceDateLabel: '—',
+    };
+  }
+
+  const start = new Date(ms);
+  const now = new Date();
+  const locale = lang === 'en' ? 'en-GB' : 'da-DK';
+  const sinceDateLabel = start.toLocaleDateString(locale, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  if (start > now) {
+    return {
+      label: tx(lang, 'Starter fremtidigt', 'Upcoming start'),
+      sinceDateLabel,
+    };
+  }
+
+  let years = now.getFullYear() - start.getFullYear();
+  let months = now.getMonth() - start.getMonth();
+  let days = now.getDate() - start.getDate();
+
+  if (days < 0) {
+    months -= 1;
+    const prevMonthLastDay = new Date(now.getFullYear(), now.getMonth(), 0).getDate();
+    days += prevMonthLastDay;
+  }
+  if (months < 0) {
+    years -= 1;
+    months += 12;
+  }
+
+  if (years > 0 && months > 0) {
+    return {
+      label: tx(
+        lang,
+        `${years} år og ${months} ${months === 1 ? 'md.' : 'mdr.'}`,
+        `${years} ${years === 1 ? 'yr' : 'yrs'} ${months} ${months === 1 ? 'mo' : 'mos'}`
+      ),
+      sinceDateLabel,
+    };
+  }
+  if (years > 0) {
+    return {
+      label: tx(lang, `${years} år`, `${years} ${years === 1 ? 'year' : 'years'}`),
+      sinceDateLabel,
+    };
+  }
+  if (months > 0) {
+    return {
+      label: tx(
+        lang,
+        `${months} ${months === 1 ? 'måned' : 'måneder'}`,
+        `${months} ${months === 1 ? 'month' : 'months'}`
+      ),
+      sinceDateLabel,
+    };
+  }
+  const safeDays = Math.max(1, days);
+  return {
+    label: tx(
+      lang,
+      `${safeDays} ${safeDays === 1 ? 'dag' : 'dage'}`,
+      `${safeDays} ${safeDays === 1 ? 'day' : 'days'}`
+    ),
+    sinceDateLabel,
+  };
+};
+
+export const calculateBillingSummary = (
+  billing: DTLBillingInfo | undefined,
+  moduleAccess: DTLModuleAccessMap | undefined,
+  subscriptionLevel: SubscriptionLevel
+) => {
+  const b = billing || createDefaultBillingInfo();
+  const basePrice = Math.max(0, Number(b.basePrice) || 0);
+
+  // Sum af ekstra månedlige tilkøb på moduler, der ikke er inkluderet i pakken
+  let monthlyAddonsTotal = 0;
+  if (moduleAccess) {
+    (Object.keys(moduleAccess) as DTLModuleKey[]).forEach((key) => {
+      const cfg = moduleAccess[key];
+      if (cfg?.enabled && !isModuleIncludedInPlan(subscriptionLevel, key)) {
+        monthlyAddonsTotal += Math.max(0, Number(cfg.addonPrice) || 0);
+      }
+    });
+  }
+
+  const addonsForInterval =
+    b.billingInterval === 'yearly' ? monthlyAddonsTotal * 12 : monthlyAddonsTotal;
+
+  if (b.arrangement === 'free_dtl_test') {
+    return {
+      isFree: true,
+      basePrice,
+      discountAmount: basePrice + addonsForInterval,
+      addonsForInterval,
+      netPeriodPrice: 0,
+      monthlyEquivalent: 0,
+      annualEquivalent: 0,
+    };
+  }
+
+  const grossPeriodPrice = basePrice + addonsForInterval;
+  let discountAmount = 0;
+
+  if (b.discountType === 'percent') {
+    const pct = Math.min(100, Math.max(0, Number(b.discountValue) || 0));
+    discountAmount = Math.round((grossPeriodPrice * pct) / 100);
+  } else if (b.discountType === 'fixed') {
+    discountAmount = Math.min(grossPeriodPrice, Math.max(0, Number(b.discountValue) || 0));
+  }
+
+  const netPeriodPrice = Math.max(0, grossPeriodPrice - discountAmount);
+  const monthlyEquivalent =
+    b.billingInterval === 'yearly' ? Math.round(netPeriodPrice / 12) : netPeriodPrice;
+  const annualEquivalent =
+    b.billingInterval === 'yearly' ? netPeriodPrice : netPeriodPrice * 12;
+
+  return {
+    isFree: false,
+    basePrice,
+    discountAmount,
+    addonsForInterval,
+    netPeriodPrice,
+    monthlyEquivalent,
+    annualEquivalent,
+  };
+};
+
+export const formatCurrency = (
+  amount: number,
+  currency: BillingCurrency = 'DKK',
+  lang: string = 'da'
+): string => {
+  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const locale = lang === 'en' ? 'en-GB' : 'da-DK';
+  return `${safe.toLocaleString(locale)} ${currency}`;
+};
+
+export const getPaymentStatusBadge = (
+  status: PaymentStatus,
+  lang: string
+): { label: string; style: string } => {
+  switch (status) {
+    case 'paid':
+      return {
+        label: tx(lang, 'Betalt', 'Paid'),
+        style: 'bg-neutral-900 text-white',
+      };
+    case 'overdue':
+      return {
+        label: tx(lang, 'Forfalden', 'Overdue'),
+        style: 'bg-orange-500 text-white',
+      };
+    case 'free':
+      return {
+        label: tx(lang, 'Gratis (DTL-test)', 'Free (DTL Test)'),
+        style: 'bg-white text-neutral-900 border border-neutral-900',
+      };
+    case 'pending':
+    default:
+      return {
+        label: tx(lang, 'Afventer betaling', 'Pending payment'),
+        style: 'bg-neutral-100 text-neutral-800 border border-neutral-300',
+      };
+  }
+};
+
 export const ageGroupsList = [
   'Senior',
   'U23',
@@ -630,10 +987,6 @@ export const EMPTY_DTL_PERMISSIONS: DTLStaffPermissions = {
   canDeleteDataPermanently: false,
 };
 
-/**
- * Udregner de aktive rettigheder for den indloggede DTL-medarbejder.
- * Hvis Ejeren simulerer en anden rolle via Developer Tools, bruges den simulerede rolles standard-rettigheder.
- */
 export const getEffectiveDtlPermissions = (
   currentUser: DTLUser | null | undefined
 ): DTLStaffPermissions => {
@@ -646,7 +999,6 @@ export const getEffectiveDtlPermissions = (
   const presetPerms =
     dtlRolePresets[currentUser.role]?.permissions || EMPTY_DTL_PERMISSIONS;
 
-  // Gør det muligt for Ejeren at teste andre DTL-roller live via Developer Tools -> Roles
   if (currentUser.isOwner) {
     return presetPerms;
   }
@@ -663,9 +1015,6 @@ export const getEffectiveDtlPermissions = (
   return presetPerms;
 };
 
-/**
- * Afgør om en medarbejder må se en bestemt fane i Super Admin.
- */
 export const canAccessSuperAdminTab = (
   tab: ActiveTab,
   perms: DTLStaffPermissions

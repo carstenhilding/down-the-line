@@ -11,6 +11,7 @@ import {
   Users,
   UserCog,
   Plug,
+  CreditCard,
   Pencil,
   Camera,
   Trash2,
@@ -41,6 +42,7 @@ import ClubUsersTab from './club-detail/ClubUsersTab';
 import ClubIntegrationsTab, {
   extractClubProviders,
 } from './club-detail/ClubIntegrationsTab';
+import BillingAndModulesPanel from './BillingAndModulesPanel';
 
 interface ClubDetailViewProps {
   club: DTLClub;
@@ -58,7 +60,13 @@ interface ClubDetailViewProps {
   onRefreshData: () => Promise<void>;
 }
 
-type ClubSubTab = 'overview' | 'teams' | 'players' | 'staff' | 'integrations';
+type ClubSubTab =
+  | 'overview'
+  | 'teams'
+  | 'players'
+  | 'staff'
+  | 'integrations'
+  | 'billing';
 
 const PLAYER_ROLES: UserRole[] = [UserRole.Player, UserRole.ExternalPlayer];
 
@@ -111,6 +119,10 @@ export default function ClubDetailView({
     canManageClubs || effectivePermissions.canManageAPIGateway;
   const canEditAi = canManageClubs || effectivePermissions.canManageAICenter;
   const canEditOverview = canManageClubs || canManageSubscription;
+  const canViewBilling =
+    canManageClubs || canManageSubscription || effectivePermissions.canViewFinances;
+  const canEditBilling =
+    canManageClubs || canManageSubscription || effectivePermissions.canViewFinances;
 
   const [activeSubTab, setActiveSubTab] = useState<ClubSubTab>('overview');
 
@@ -127,6 +139,12 @@ export default function ClubDetailView({
     setRemoveLogo(false);
     setIsEditingClub(false);
   }, [club.id, club.logoUrl]);
+
+  useEffect(() => {
+    if (!canViewBilling && activeSubTab === 'billing') {
+      setActiveSubTab('overview');
+    }
+  }, [canViewBilling, activeSubTab]);
 
   const sortedTeams = useMemo(() => sortTeams(teams), [teams]);
 
@@ -221,6 +239,15 @@ export default function ClubDetailView({
       icon: Plug,
       count: providersCount > 0 ? providersCount : undefined,
     },
+    ...(canViewBilling
+      ? [
+          {
+            id: 'billing' as ClubSubTab,
+            label: tx(lang, 'Økonomi & Moduler', 'Billing & Modules'),
+            icon: CreditCard,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -487,6 +514,22 @@ export default function ClubDetailView({
           canManageClubs={canManageClubs}
           canEditIntegrations={canEditIntegrations}
           canEditAi={canEditAi}
+          onFeedback={onFeedback}
+          onRefreshData={onRefreshData}
+        />
+      )}
+
+      {activeSubTab === 'billing' && canViewBilling && (
+        <BillingAndModulesPanel
+          entityType="club"
+          entityId={club.id}
+          entityName={club.name}
+          subscriptionLevel={club.subscriptionLevel}
+          billing={club.billing}
+          moduleAccess={club.moduleAccess}
+          createdAt={club.createdAt}
+          lang={lang}
+          canEdit={canEditBilling}
           onFeedback={onFeedback}
           onRefreshData={onRefreshData}
         />

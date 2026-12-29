@@ -8,6 +8,61 @@ export type SubscriptionLevel =
   'Performance' | 'Elite' | 'Enterprise' | 
   'Federation';
 
+// Moduler på platformen (til modul-matrix & tilkøb)
+export type DTLModuleKey =
+  | 'the_turf'        // The Turf (Session Planner & Øvelsesbibliotek)
+  | 'dtl_studio'      // DTL Studio (Taktik & 3D)
+  | 'infinite_canvas' // The Infinite Canvas (Dashboard)
+  | 'player_data'     // Spillerdata, Readiness & Belastning
+  | 'idp'             // Individuelle Udviklingsplaner (IDP)
+  | 'video'           // Videoanalyse
+  | 'scouting'        // Scouting & Rekruttering
+  | 'gps_ecosystem'   // GPS & Økosystem-integrationer
+  | 'ai_assistant';   // AI Assistent & Auto-tagging
+
+export interface DTLModuleAddon {
+  enabled: boolean;
+  isAddon?: boolean;       // True hvis tilkøbt uden for standardpakken
+  addonPrice?: number;     // Ekstra månedlig pris ved tilkøb
+}
+
+export type DTLModuleAccessMap = Partial<Record<DTLModuleKey, DTLModuleAddon>>;
+
+// Økonomi & Betaling (Ingen prøveperioder: enten betalende eller gratis DTL-test)
+export type BillingArrangement = 'paid' | 'free_dtl_test';
+export type PaymentStatus = 'paid' | 'pending' | 'overdue' | 'free';
+export type BillingInterval = 'monthly' | 'yearly';
+export type BillingCurrency = 'DKK' | 'EUR' | 'USD';
+export type DiscountType = 'none' | 'percent' | 'fixed';
+
+export interface DTLPaymentRecord {
+  id: string;
+  date: string;           // YYYY-MM-DD
+  amount: number;
+  currency: BillingCurrency;
+  status: 'paid' | 'pending' | 'overdue';
+  description: string;
+  invoiceNumber?: string;
+}
+
+export interface DTLBillingInfo {
+  arrangement: BillingArrangement;
+  paymentStatus: PaymentStatus;
+  currency: BillingCurrency;
+  billingInterval: BillingInterval;
+  basePrice: number;
+  discountType: DiscountType;
+  discountValue: number;
+  discountReason?: string;
+  freeReason?: string;       // F.eks. "Tester for DTL"
+  freeUntilDate?: string;    // YYYY-MM-DD (valgfri slutdato for gratis testperiode)
+  customerSince?: string;    // YYYY-MM-DD (bruges til beregning af kundetid)
+  nextBillingDate?: string;  // YYYY-MM-DD
+  lastPaymentDate?: string;  // YYYY-MM-DD
+  billingNotes?: string;
+  payments?: DTLPaymentRecord[];
+}
+
 // Roller - Opdelt skarpt mellem DTL Interne Roller og Klub Roller
 export enum UserRole {
   Unauthenticated = 'unauthenticated',
@@ -88,8 +143,10 @@ export interface DTLClub {
   subscriptionLevel: SubscriptionLevel;
   isActive: boolean;
   deactivatedAt?: any;
-  createdAt: number;
+  createdAt: any;
   contacts?: DTLClubContact[];
+  billing?: DTLBillingInfo;
+  moduleAccess?: DTLModuleAccessMap;
   
   integrations?: {
     veoEnabled?: boolean;
@@ -143,9 +200,14 @@ export interface DTLUser {
 
   isActive?: boolean;
   deactivatedAt?: any;
+  createdAt?: any;
   lastLoginAt?: any;
   isDTLStaff?: boolean; 
   isOwner?: boolean; // Beskyttelses-flag: Ejer kan aldrig slettes
+
+  // Økonomi & Moduler (for individuelle brugere uden klub)
+  billing?: DTLBillingInfo;
+  moduleAccess?: DTLModuleAccessMap;
 
   // Adressekort & Profiloplysninger
   photoUrl?: string;
@@ -235,8 +297,11 @@ export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
         specialties: data.specialties || '',
         availabilityStatus: data.availabilityStatus,
         isActive: data.isActive !== false,
+        createdAt: data.createdAt,
         isDTLStaff: isOwnerAccount ? true : (data.isDTLStaff === true), 
         isOwner: isOwnerAccount,
+        billing: data.billing,
+        moduleAccess: data.moduleAccess,
         photoUrl: data.photoUrl || '',
         phone: data.phone || '',
         birthDate: data.birthDate || '',
