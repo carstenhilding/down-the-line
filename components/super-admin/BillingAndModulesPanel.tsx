@@ -7,6 +7,8 @@ import {
   Calendar,
   Layers,
   Receipt,
+  FileText,
+  Tag,
   Pencil,
   Save,
   X,
@@ -21,22 +23,28 @@ import {
   DTLModuleAccessMap,
   DTLBillingInfo,
   DTLPaymentRecord,
+  DTLPricingCatalog,
   BillingArrangement,
   PaymentStatus,
   BillingInterval,
   BillingCurrency,
   DiscountType,
 } from '@/lib/server/data';
+import { useUser } from '@/components/UserContext';
 import { db } from '@/firebase/config';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
   DTL_MODULES_CATALOG,
+  PAYMENT_TERMS_OPTIONS,
   FeedbackMessage,
   tx,
   isModuleIncludedInPlan,
   createDefaultBillingInfo,
+  createDefaultPricingCatalog,
+  fetchPricingCatalog,
+  logBillingAudit,
   calculateCustomerTenure,
   calculateBillingSummary,
   formatCurrency,
@@ -70,6 +78,11 @@ const buildInitialBilling = (
   return {
     ...defaults,
     ...billing,
+    paymentTermsDays:
+      typeof billing.paymentTermsDays === 'number' &&
+      !Number.isNaN(billing.paymentTermsDays)
+        ? billing.paymentTermsDays
+        : defaults.paymentTermsDays,
     payments: Array.isArray(billing.payments) ? billing.payments : [],
   };
 };
@@ -99,6 +112,14 @@ const buildInitialModules = (
   return result;
 };
 
+const getPaymentTermsLabel = (days: number | undefined, lang: string): string => {
+  const safeDays =
+    typeof days === 'number' && !Number.isNaN(days) ? days : 14;
+  const match = PAYMENT_TERMS_OPTIONS.find((opt) => opt.days === safeDays);
+  if (match) return lang === 'en' ? match.labelEn : match.labelDa;
+  return tx(lang, `Netto ${safeDays} dage`, `Net ${safeDays} days`);
+};
+
 export default function BillingAndModulesPanel({
   entityType,
   entityId,
@@ -114,10 +135,15 @@ export default function BillingAndModulesPanel({
   onRefreshData,
 }: BillingAndModulesPanelProps) {
   const isEn = lang === 'en';
+  const { user: currentUser } = useUser();
   const collectionName = entityType === 'club' ? 'clubs' : 'users';
 
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+
+  const [pricingCatalog, setPricingCatalog] = useState<DTLPricingCatalog>(() =>
+    createDefaultPricingCatalog()
+  );
 
   const [billingForm, setBillingForm] = useState<DTLBillingInfo>(() =>
     buildInitialBilling(billing, createdAt)
@@ -138,6 +164,16 @@ export default function BillingAndModulesPanel({
   });
 
   useEffect(() => {
+    let isMounted = true;
+    fetchPricingCatalog().then((loaded) => {
+      if (isMounted) setPricingCatalog(loaded);
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
     setIsEditing(false);
     setBillingForm(buildInitialBilling(billing, createdAt));
     setModulesForm(buildInitialModules(moduleAccess, subscriptionLevel));
@@ -154,8 +190,7 @@ export default function BillingAndModulesPanel({
   );
 
   const activeModulesCount = useMemo(
-    () =>
-      DTL_MODULES_CATALOG.filter((m) => modulesForm[m.key]?.enabled).length,
+    () => DTL_MODULES_CATALOG.filter((m) => modulesForm[m.key]?.enabled).length,
     [modulesForm]
   );
 
@@ -168,6 +203,14 @@ export default function BillingAndModulesPanel({
       ).length,
     [modulesForm, subscriptionLevel]
   );
+
+  const currentListPrice = useMemo(() => {
+    const planEntry = pricingCatalog.plans?.[subscriptionLevel];
+    if (!planEntry) return 0;
+    return billingForm.billingInterval === 'yearly'
+      ? Math.max(0, Number(planEntry.yearly) || 0)
+      : Math.max(0, Number(planEntry.monthly) || 0);
+  }, [pricingCatalog, subscriptionLevel, billingForm.billingInterval]);
 
   const handleCancelEdit = () => {
     setIsEditing(false);
@@ -188,18 +231,38 @@ export default function BillingAndModulesPanel({
     }));
   };
 
+  const handleApplyListPrice = () => {
+    if (!isEditing || !canEdit || currentListPrice <= 0) return;
+    setBillingForm((prev) => ({
+      ...prev,
+      currency: pricingCatalog.currency || prev.currency,
+      basePrice: currentListPrice,
+    }));
+  };
+
   const handleToggleModule = (key: DTLModuleKey) => {
     if (!isEditing || !canEdit) return;
     const included = isModuleIncludedInPlan(subscriptionLevel, key);
+    const catalogAddonPrice =
+      pricingCatalog.currency === billingForm.currency
+        ? Math.max(0, Number(pricingCatalog.moduleAddonsMonthly?.[key]) || 0)
+        : 0;
+
     setModulesForm((prev) => {
       const current = prev[key];
       const nextEnabled = !(current?.enabled ?? included);
+      const existingPrice = Number(current?.addonPrice) || 0;
       return {
         ...prev,
         [key]: {
           enabled: nextEnabled,
           isAddon: !included && nextEnabled,
-          addonPrice: current?.addonPrice || 0,
+          addonPrice:
+            !included && nextEnabled
+              ? existingPrice > 0
+                ? existingPrice
+                : catalogAddonPrice
+              : existingPrice,
         },
       };
     });
@@ -243,6 +306,19 @@ export default function BillingAndModulesPanel({
     lastPaymentDate: source.lastPaymentDate || '',
     billingNotes: (source.billingNotes || '').trim(),
     payments: Array.isArray(source.payments) ? source.payments : [],
+    companyName: (source.companyName || '').trim(),
+    cvrOrVat: (source.cvrOrVat || '').trim(),
+    eanNumber: (source.eanNumber || '').trim(),
+    invoiceEmail: (source.invoiceEmail || '').trim(),
+    invoiceAddress: (source.invoiceAddress || '').trim(),
+    poReference: (source.poReference || '').trim(),
+    paymentTermsDays:
+      typeof source.paymentTermsDays === 'number' &&
+      !Number.isNaN(source.paymentTermsDays)
+        ? source.paymentTermsDays
+        : 14,
+    stripeCustomerId: (source.stripeCustomerId || '').trim(),
+    stripeSubscriptionId: (source.stripeSubscriptionId || '').trim(),
   });
 
   const buildCleanModulesPayload = (
@@ -256,10 +332,112 @@ export default function BillingAndModulesPanel({
       clean[mod.key] = {
         enabled,
         isAddon: !included && enabled,
-        addonPrice: !included && enabled ? Math.max(0, Number(entry?.addonPrice) || 0) : 0,
+        addonPrice:
+          !included && enabled ? Math.max(0, Number(entry?.addonPrice) || 0) : 0,
       };
     });
     return clean;
+  };
+
+  const collectBillingChanges = (
+    prev: DTLBillingInfo,
+    next: DTLBillingInfo
+  ): string[] => {
+    const changes: string[] = [];
+    if (prev.arrangement !== next.arrangement) {
+      changes.push(
+        `${tx(lang, 'Aftale', 'Agreement')}: ${prev.arrangement} → ${next.arrangement}`
+      );
+    }
+    if (prev.paymentStatus !== next.paymentStatus) {
+      changes.push(
+        `${tx(lang, 'Status', 'Status')}: ${prev.paymentStatus} → ${next.paymentStatus}`
+      );
+    }
+    if (prev.billingInterval !== next.billingInterval) {
+      changes.push(
+        `${tx(lang, 'Interval', 'Interval')}: ${prev.billingInterval} → ${next.billingInterval}`
+      );
+    }
+    if (prev.currency !== next.currency) {
+      changes.push(
+        `${tx(lang, 'Valuta', 'Currency')}: ${prev.currency} → ${next.currency}`
+      );
+    }
+    if (prev.basePrice !== next.basePrice) {
+      changes.push(
+        `${tx(lang, 'Basispris', 'Base price')}: ${prev.basePrice} → ${next.basePrice} ${next.currency}`
+      );
+    }
+    if (
+      prev.discountType !== next.discountType ||
+      prev.discountValue !== next.discountValue
+    ) {
+      changes.push(
+        `${tx(lang, 'Rabat', 'Discount')}: ${next.discountType} (${next.discountValue})`
+      );
+    }
+    if (prev.customerSince !== next.customerSince) {
+      changes.push(
+        `${tx(lang, 'Kunde siden', 'Customer since')}: ${next.customerSince || '—'}`
+      );
+    }
+    if (prev.nextBillingDate !== next.nextBillingDate) {
+      changes.push(
+        `${tx(lang, 'Næste betaling', 'Next billing')}: ${next.nextBillingDate || '—'}`
+      );
+    }
+    if (prev.freeUntilDate !== next.freeUntilDate) {
+      changes.push(
+        `${tx(lang, 'Gratis til', 'Free until')}: ${next.freeUntilDate || '—'}`
+      );
+    }
+    if (
+      prev.companyName !== next.companyName ||
+      prev.cvrOrVat !== next.cvrOrVat ||
+      prev.eanNumber !== next.eanNumber ||
+      prev.invoiceEmail !== next.invoiceEmail ||
+      prev.invoiceAddress !== next.invoiceAddress ||
+      prev.poReference !== next.poReference ||
+      prev.paymentTermsDays !== next.paymentTermsDays
+    ) {
+      changes.push(tx(lang, 'B2B-fakturadata opdateret', 'B2B invoice details updated'));
+    }
+    if (
+      prev.discountReason !== next.discountReason ||
+      prev.freeReason !== next.freeReason ||
+      prev.billingNotes !== next.billingNotes
+    ) {
+      changes.push(tx(lang, 'Noter/begrundelse opdateret', 'Notes/reason updated'));
+    }
+    return changes;
+  };
+
+  const collectModuleChanges = (
+    prev: DTLModuleAccessMap,
+    next: DTLModuleAccessMap
+  ): string[] => {
+    const changes: string[] = [];
+    DTL_MODULES_CATALOG.forEach((mod) => {
+      const p = prev[mod.key];
+      const n = next[mod.key];
+      const label = isEn ? mod.labelEn : mod.labelDa;
+      if (!!p?.enabled !== !!n?.enabled) {
+        changes.push(
+          `${label}: ${
+            n?.enabled ? tx(lang, 'Slået til', 'Enabled') : tx(lang, 'Slået fra', 'Disabled')
+          }`
+        );
+      } else if (
+        !!n?.enabled &&
+        (Number(p?.addonPrice) || 0) !== (Number(n?.addonPrice) || 0)
+      ) {
+        changes.push(
+          `${label}: +${Number(p?.addonPrice) || 0} → +${Number(n?.addonPrice) || 0}`
+        );
+      }
+    });
+    return changes;
   };
 
   const handleSaveAll = async (e: React.FormEvent) => {
@@ -270,6 +448,13 @@ export default function BillingAndModulesPanel({
     onFeedback?.(null);
 
     try {
+      const previousBilling = buildCleanBillingPayload(
+        buildInitialBilling(billing, createdAt)
+      );
+      const previousModules = buildCleanModulesPayload(
+        buildInitialModules(moduleAccess, subscriptionLevel)
+      );
+
       const cleanBilling = buildCleanBillingPayload(billingForm);
       const cleanModules = buildCleanModulesPayload(modulesForm);
 
@@ -278,6 +463,49 @@ export default function BillingAndModulesPanel({
         moduleAccess: cleanModules,
         updatedAt: serverTimestamp(),
       });
+
+      const billingChanges = collectBillingChanges(previousBilling, cleanBilling);
+      const moduleChanges = collectModuleChanges(previousModules, cleanModules);
+
+      if (billingChanges.length > 0) {
+        await logBillingAudit({
+          entityType,
+          entityId,
+          entityName,
+          action: 'billing_updated',
+          summary: tx(
+            lang,
+            `Opdaterede aftale og fakturadata (${billingChanges.length} ændring${
+              billingChanges.length === 1 ? '' : 'er'
+            }).`,
+            `Updated billing agreement and invoice details (${billingChanges.length} change${
+              billingChanges.length === 1 ? '' : 's'
+            }).`
+          ),
+          details: billingChanges.join(' · '),
+          performedBy: currentUser,
+        });
+      }
+
+      if (moduleChanges.length > 0) {
+        await logBillingAudit({
+          entityType,
+          entityId,
+          entityName,
+          action: 'modules_updated',
+          summary: tx(
+            lang,
+            `Ændrede modul-adgang (${moduleChanges.length} modul${
+              moduleChanges.length === 1 ? '' : 'er'
+            }).`,
+            `Updated module access (${moduleChanges.length} module${
+              moduleChanges.length === 1 ? '' : 's'
+            }).`
+          ),
+          details: moduleChanges.join(' · '),
+          performedBy: currentUser,
+        });
+      }
 
       setBillingForm(cleanBilling);
       setModulesForm(cleanModules);
@@ -362,6 +590,30 @@ export default function BillingAndModulesPanel({
         updatedAt: serverTimestamp(),
       });
 
+      await logBillingAudit({
+        entityType,
+        entityId,
+        entityName,
+        action: 'payment_recorded',
+        summary: tx(
+          lang,
+          `Registrerede ${formatCurrency(record.amount, record.currency, lang)} (${
+            getPaymentStatusBadge(record.status, lang).label
+          }).`,
+          `Recorded ${formatCurrency(record.amount, record.currency, lang)} (${
+            getPaymentStatusBadge(record.status, lang).label
+          }).`
+        ),
+        details: [
+          record.date,
+          record.invoiceNumber ? `${tx(lang, 'Faktura', 'Invoice')}: ${record.invoiceNumber}` : null,
+          record.description || null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        performedBy: currentUser,
+      });
+
       setBillingForm(nextBilling);
       setNewPayment({
         date: new Date().toISOString().slice(0, 10),
@@ -398,6 +650,7 @@ export default function BillingAndModulesPanel({
     onFeedback?.(null);
 
     try {
+      const removed = (billingForm.payments || []).find((p) => p.id === paymentId);
       const nextPayments = (billingForm.payments || []).filter(
         (p) => p.id !== paymentId
       );
@@ -409,6 +662,40 @@ export default function BillingAndModulesPanel({
       await updateDoc(doc(db, collectionName, entityId), {
         billing: nextBilling,
         updatedAt: serverTimestamp(),
+      });
+
+      await logBillingAudit({
+        entityType,
+        entityId,
+        entityName,
+        action: 'payment_removed',
+        summary: removed
+          ? tx(
+              lang,
+              `Fjernede postering på ${formatCurrency(
+                removed.amount,
+                removed.currency || billingForm.currency,
+                lang
+              )}.`,
+              `Removed entry of ${formatCurrency(
+                removed.amount,
+                removed.currency || billingForm.currency,
+                lang
+              )}.`
+            )
+          : tx(lang, 'Fjernede en betalingspostering.', 'Removed a payment entry.'),
+        details: removed
+          ? [
+              removed.date,
+              removed.invoiceNumber
+                ? `${tx(lang, 'Faktura', 'Invoice')}: ${removed.invoiceNumber}`
+                : null,
+              removed.description || null,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : '',
+        performedBy: currentUser,
       });
 
       setBillingForm(nextBilling);
@@ -434,7 +721,7 @@ export default function BillingAndModulesPanel({
   };
 
   const renderField = (
-    label: string,
+    label: React.ReactNode,
     displayValue: string | undefined | null,
     control: React.ReactNode,
     colSpanClass = ''
@@ -479,6 +766,12 @@ export default function BillingAndModulesPanel({
   const sortedPayments = [...(billingForm.payments || [])].sort((a, b) =>
     (b.date || '').localeCompare(a.date || '')
   );
+
+  const showListPriceHint =
+    currentListPrice > 0 &&
+    billingForm.arrangement === 'paid' &&
+    billingForm.currency === pricingCatalog.currency &&
+    billingForm.basePrice !== currentListPrice;
 
   return (
     <div className={GLOBAL_SPACING.stack}>
@@ -579,7 +872,7 @@ export default function BillingAndModulesPanel({
         </div>
       </div>
 
-      {/* FORMULAR: AFTALE & BETALING + MODUL-MATRIX */}
+      {/* FORMULAR: AFTALE & BETALING + B2B-FAKTURADATA + MODUL-MATRIX */}
       <form onSubmit={handleSaveAll} className={GLOBAL_SPACING.stack}>
         {/* KORT 1: AFTALE, PRIS & RABAT */}
         <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
@@ -600,7 +893,28 @@ export default function BillingAndModulesPanel({
             </div>
 
             {canEdit && (
-              <div className="flex items-center gap-2 self-start sm:self-auto">
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                {isEditing &&
+                  billingForm.arrangement === 'paid' &&
+                  currentListPrice > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleApplyListPrice}
+                      className="h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-900 bg-white hover:bg-neutral-100 text-neutral-900 text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Tag className="w-3.5 h-3.5 text-orange-500" />
+                      <span>
+                        {tx(lang, 'Anvend listepris', 'Apply list price')} (
+                        {formatCurrency(
+                          currentListPrice,
+                          pricingCatalog.currency,
+                          lang
+                        )}
+                        )
+                      </span>
+                    </button>
+                  )}
+
                 {!isEditing ? (
                   <button
                     type="button"
@@ -823,7 +1137,21 @@ export default function BillingAndModulesPanel({
 
                   {renderField(
                     `${tx(lang, 'Basispris', 'Base Price')} (${billingForm.currency})`,
-                    formatCurrency(billingForm.basePrice, billingForm.currency, lang),
+                    showListPriceHint
+                      ? `${formatCurrency(
+                          billingForm.basePrice,
+                          billingForm.currency,
+                          lang
+                        )} (${tx(lang, 'Liste:', 'List:')} ${formatCurrency(
+                          currentListPrice,
+                          pricingCatalog.currency,
+                          lang
+                        )})`
+                      : formatCurrency(
+                          billingForm.basePrice,
+                          billingForm.currency,
+                          lang
+                        ),
                     <input
                       type="number"
                       min={0}
@@ -937,8 +1265,8 @@ export default function BillingAndModulesPanel({
                       type="text"
                       placeholder={tx(
                         lang,
-                        'EAN / CVR / særlige aftaler...',
-                        'VAT / PO number / notes...'
+                        'Særlige aftaler eller bemærkninger...',
+                        'Special terms or remarks...'
                       )}
                       className={UI_CLASSES.input}
                       value={billingForm.billingNotes || ''}
@@ -953,7 +1281,174 @@ export default function BillingAndModulesPanel({
           </div>
         </div>
 
-        {/* KORT 2: MODUL-MATRIX & TILKØB */}
+        {/* KORT 2: B2B-FAKTURADATA (CVR / EAN / FAKTURA-EMAIL / BETALINGSFRIST) */}
+        <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
+          <div
+            className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
+          >
+            <div>
+              <span className={UI_CLASSES.label}>
+                {entityType === 'club'
+                  ? tx(
+                      lang,
+                      'Fakturering & Juridiske Oplysninger',
+                      'Billing & Legal Details'
+                    )
+                  : tx(
+                      lang,
+                      'Valgfri fakturering (klub / virksomhed)',
+                      'Optional B2B billing (club / company)'
+                    )}
+              </span>
+              <h3 className="text-xs font-black uppercase tracking-wider text-neutral-900 flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-orange-500" />
+                {tx(
+                  lang,
+                  'Fakturaoplysninger (B2B / CVR / EAN)',
+                  'Invoice Details (B2B / VAT / EAN)'
+                )}
+              </h3>
+            </div>
+          </div>
+
+          <div
+            className={`${GLOBAL_SPACING.card} grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 ${GLOBAL_SPACING.grid}`}
+          >
+            {renderField(
+              tx(lang, 'Juridisk navn / Virksomhed', 'Legal Name / Company'),
+              billingForm.companyName,
+              <input
+                type="text"
+                placeholder={
+                  entityType === 'club'
+                    ? tx(lang, 'F.eks. Esbjerg fB A/S', 'e.g. Club Name Ltd.')
+                    : tx(lang, 'Valgfri klub eller firma', 'Optional club or company')
+                }
+                className={UI_CLASSES.input}
+                value={billingForm.companyName || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, companyName: e.target.value })
+                }
+              />
+            )}
+
+            {renderField(
+              tx(lang, 'CVR / VAT-nummer', 'CVR / VAT Number'),
+              billingForm.cvrOrVat,
+              <input
+                type="text"
+                placeholder="DK12345678"
+                className={UI_CLASSES.input}
+                value={billingForm.cvrOrVat || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, cvrOrVat: e.target.value })
+                }
+              />
+            )}
+
+            {renderField(
+              tx(lang, 'EAN-nummer', 'EAN Number'),
+              billingForm.eanNumber,
+              <input
+                type="text"
+                placeholder="5798000000000"
+                className={UI_CLASSES.input}
+                value={billingForm.eanNumber || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, eanNumber: e.target.value })
+                }
+              />
+            )}
+
+            {renderField(
+              tx(lang, 'Betalingsfrist', 'Payment Terms'),
+              getPaymentTermsLabel(billingForm.paymentTermsDays, lang),
+              <select
+                className={UI_CLASSES.select}
+                value={
+                  typeof billingForm.paymentTermsDays === 'number' &&
+                  !Number.isNaN(billingForm.paymentTermsDays)
+                    ? billingForm.paymentTermsDays
+                    : 14
+                }
+                onChange={(e) =>
+                  setBillingForm({
+                    ...billingForm,
+                    paymentTermsDays: Number(e.target.value),
+                  })
+                }
+              >
+                {PAYMENT_TERMS_OPTIONS.map((opt) => (
+                  <option key={opt.days} value={opt.days}>
+                    {isEn ? opt.labelEn : opt.labelDa}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {renderField(
+              tx(lang, 'Faktura-email', 'Invoice Email'),
+              billingForm.invoiceEmail,
+              <input
+                type="email"
+                placeholder="faktura@klub.dk"
+                className={UI_CLASSES.input}
+                value={billingForm.invoiceEmail || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, invoiceEmail: e.target.value })
+                }
+              />
+            )}
+
+            {renderField(
+              tx(lang, 'PO-nr. / Reference', 'PO / Reference'),
+              billingForm.poReference,
+              <input
+                type="text"
+                placeholder={tx(lang, 'F.eks. PO-2026-14', 'e.g. PO-2026-14')}
+                className={UI_CLASSES.input}
+                value={billingForm.poReference || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, poReference: e.target.value })
+                }
+              />
+            )}
+
+            {renderField(
+              tx(lang, 'Fakturaadresse', 'Invoice Address'),
+              billingForm.invoiceAddress,
+              <input
+                type="text"
+                placeholder={tx(
+                  lang,
+                  'Vejnavn, postnr. og by',
+                  'Street, postal code, and city'
+                )}
+                className={UI_CLASSES.input}
+                value={billingForm.invoiceAddress || ''}
+                onChange={(e) =>
+                  setBillingForm({ ...billingForm, invoiceAddress: e.target.value })
+                }
+              />,
+              'sm:col-span-2'
+            )}
+          </div>
+
+          {(billingForm.stripeCustomerId || billingForm.stripeSubscriptionId) && (
+            <div
+              className={`border-t border-neutral-100 bg-neutral-50/70 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-mono text-neutral-500 ${GLOBAL_SPACING.card}`}
+            >
+              {billingForm.stripeCustomerId && (
+                <span>Stripe Customer: {billingForm.stripeCustomerId}</span>
+              )}
+              {billingForm.stripeSubscriptionId && (
+                <span>Stripe Subscription: {billingForm.stripeSubscriptionId}</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* KORT 3: MODUL-MATRIX & TILKØB */}
         <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
           <div
             className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
@@ -1048,7 +1543,11 @@ export default function BillingAndModulesPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-100">
                     {included && isEnabled && (
                       <span className="px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded bg-neutral-100 text-neutral-700 border border-neutral-200">
-                        {tx(lang, `Inkl. i ${subscriptionLevel}`, `Incl. in ${subscriptionLevel}`)}
+                        {tx(
+                          lang,
+                          `Inkl. i ${subscriptionLevel}`,
+                          `Incl. in ${subscriptionLevel}`
+                        )}
                       </span>
                     )}
                     {isAddon && (
@@ -1068,8 +1567,8 @@ export default function BillingAndModulesPanel({
                     )}
 
                     {/* Tilkøbspris pr. måned når modulet er slået til uden for pakken */}
-                    {isAddon && (
-                      isEditing && canEdit ? (
+                    {isAddon &&
+                      (isEditing && canEdit ? (
                         <div className="inline-flex items-center gap-1">
                           <span className="text-[9px] font-bold uppercase text-neutral-500">
                             +{billingForm.currency}/{tx(lang, 'md.', 'mo')}
@@ -1096,8 +1595,7 @@ export default function BillingAndModulesPanel({
                           )}
                           /{tx(lang, 'md.', 'mo')}
                         </span>
-                      )
-                    )}
+                      ))}
                   </div>
                 </div>
               );
@@ -1106,7 +1604,7 @@ export default function BillingAndModulesPanel({
         </div>
       </form>
 
-      {/* KORT 3: BETALINGS- & FAKTURAHISTORIK */}
+      {/* KORT 4: BETALINGS- & FAKTURAHISTORIK */}
       <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
         <div
           className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}

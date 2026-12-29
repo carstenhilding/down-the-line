@@ -8,10 +8,21 @@ import {
   DTLModuleKey,
   DTLModuleAccessMap,
   DTLBillingInfo,
+  DTLPricingCatalog,
+  DTLBillingAuditAction,
   BillingCurrency,
   BillingInterval,
   PaymentStatus,
 } from '@/lib/server/data';
+import { db } from '@/firebase/config';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  addDoc,
+  collection,
+  serverTimestamp,
+} from 'firebase/firestore';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 
 // --- ÉN GLOBAL SPACING-REGEL FOR HELE SUPER ADMIN ---
@@ -543,6 +554,14 @@ export const SUBSCRIPTION_DEFAULT_MODULES: Record<SubscriptionLevel, DTLModuleKe
   ],
 };
 
+export const PAYMENT_TERMS_OPTIONS = [
+  { days: 0, labelDa: 'Straks (Netto 0)', labelEn: 'Due on receipt (Net 0)' },
+  { days: 8, labelDa: 'Netto 8 dage', labelEn: 'Net 8 days' },
+  { days: 14, labelDa: 'Netto 14 dage', labelEn: 'Net 14 days' },
+  { days: 30, labelDa: 'Netto 30 dage', labelEn: 'Net 30 days' },
+  { days: 60, labelDa: 'Netto 60 dage', labelEn: 'Net 60 days' },
+] as const;
+
 export const isModuleIncludedInPlan = (
   level: SubscriptionLevel,
   moduleKey: DTLModuleKey
@@ -569,7 +588,187 @@ export const createDefaultBillingInfo = (fallbackCreatedAt?: any): DTLBillingInf
     lastPaymentDate: '',
     billingNotes: '',
     payments: [],
+    companyName: '',
+    cvrOrVat: '',
+    eanNumber: '',
+    invoiceEmail: '',
+    invoiceAddress: '',
+    poReference: '',
+    paymentTermsDays: 14,
+    stripeCustomerId: '',
+    stripeSubscriptionId: '',
   };
+};
+
+// --- CENTRAL PRISLISTE (settings/pricing) ---
+export const PRICING_SETTINGS_DOC_PATH = ['settings', 'pricing'] as const;
+
+export const createDefaultPricingCatalog = (): DTLPricingCatalog => {
+  const plans: DTLPricingCatalog['plans'] = {};
+  subscriptionLevels.forEach((level) => {
+    plans[level] = { monthly: 0, yearly: 0 };
+  });
+
+  const moduleAddonsMonthly: DTLPricingCatalog['moduleAddonsMonthly'] = {};
+  DTL_MODULES_CATALOG.forEach((mod) => {
+    moduleAddonsMonthly[mod.key] = 0;
+  });
+
+  return {
+    currency: 'DKK',
+    plans,
+    moduleAddonsMonthly,
+  };
+};
+
+export const fetchPricingCatalog = async (): Promise<DTLPricingCatalog> => {
+  const defaults = createDefaultPricingCatalog();
+  try {
+    const snap = await getDoc(
+      doc(db, PRICING_SETTINGS_DOC_PATH[0], PRICING_SETTINGS_DOC_PATH[1])
+    );
+    if (!snap.exists()) return defaults;
+    const data = snap.data() as Partial<DTLPricingCatalog>;
+
+    const mergedPlans: DTLPricingCatalog['plans'] = { ...defaults.plans };
+    subscriptionLevels.forEach((level) => {
+      const existing = data.plans?.[level];
+      if (existing) {
+        mergedPlans[level] = {
+          monthly: Math.max(0, Number(existing.monthly) || 0),
+          yearly: Math.max(0, Number(existing.yearly) || 0),
+        };
+      }
+    });
+
+    const mergedAddons: DTLPricingCatalog['moduleAddonsMonthly'] = {
+      ...defaults.moduleAddonsMonthly,
+    };
+    DTL_MODULES_CATALOG.forEach((mod) => {
+      if (
+        data.moduleAddonsMonthly &&
+        data.moduleAddonsMonthly[mod.key] !== undefined
+      ) {
+        mergedAddons[mod.key] = Math.max(
+          0,
+          Number(data.moduleAddonsMonthly[mod.key]) || 0
+        );
+      }
+    });
+
+    return {
+      currency: data.currency || 'DKK',
+      plans: mergedPlans,
+      moduleAddonsMonthly: mergedAddons,
+      updatedAt: data.updatedAt,
+      updatedByName: data.updatedByName,
+    };
+  } catch (error) {
+    console.warn('Kunne ikke hente prisliste fra Firestore:', error);
+    return defaults;
+  }
+};
+
+export const savePricingCatalog = async (
+  catalog: DTLPricingCatalog,
+  performedBy?: DTLUser | null
+): Promise<void> => {
+  const cleanPlans: DTLPricingCatalog['plans'] = {};
+  subscriptionLevels.forEach((level) => {
+    const entry = catalog.plans?.[level];
+    cleanPlans[level] = {
+      monthly: Math.max(0, Number(entry?.monthly) || 0),
+      yearly: Math.max(0, Number(entry?.yearly) || 0),
+    };
+  });
+
+  const cleanAddons: DTLPricingCatalog['moduleAddonsMonthly'] = {};
+  DTL_MODULES_CATALOG.forEach((mod) => {
+    cleanAddons[mod.key] = Math.max(
+      0,
+      Number(catalog.moduleAddonsMonthly?.[mod.key]) || 0
+    );
+  });
+
+  await setDoc(
+    doc(db, PRICING_SETTINGS_DOC_PATH[0], PRICING_SETTINGS_DOC_PATH[1]),
+    {
+      currency: catalog.currency || 'DKK',
+      plans: cleanPlans,
+      moduleAddonsMonthly: cleanAddons,
+      updatedAt: serverTimestamp(),
+      updatedByName: performedBy?.name || performedBy?.email || 'Super Admin',
+    },
+    { merge: true }
+  );
+};
+
+// --- ØKONOMI-AUDITLOG (billingAuditLogs) ---
+export const logBillingAudit = async (entry: {
+  entityType: 'club' | 'user' | 'pricing_catalog';
+  entityId: string;
+  entityName: string;
+  action: DTLBillingAuditAction;
+  summary: string;
+  details?: string;
+  performedBy?: DTLUser | null;
+}): Promise<void> => {
+  try {
+    await addDoc(collection(db, 'billingAuditLogs'), {
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      entityName: entry.entityName,
+      action: entry.action,
+      summary: entry.summary,
+      details: entry.details || '',
+      performedByUserId: entry.performedBy?.id || null,
+      performedByName:
+        entry.performedBy?.name || entry.performedBy?.email || 'System',
+      performedByRole: entry.performedBy?.role || null,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('Kunne ikke gemme billingAuditLogs-post:', error);
+  }
+};
+
+export const getBillingAuditActionBadge = (
+  action: DTLBillingAuditAction,
+  lang: string
+): { label: string; style: string } => {
+  switch (action) {
+    case 'payment_recorded':
+      return {
+        label: tx(lang, 'Betaling registreret', 'Payment recorded'),
+        style: 'bg-neutral-900 text-white',
+      };
+    case 'quick_mark_paid':
+      return {
+        label: tx(lang, 'Markeret betalt', 'Marked paid'),
+        style: 'bg-neutral-900 text-white',
+      };
+    case 'payment_removed':
+      return {
+        label: tx(lang, 'Postering fjernet', 'Payment removed'),
+        style: 'bg-orange-500 text-white',
+      };
+    case 'modules_updated':
+      return {
+        label: tx(lang, 'Moduler ændret', 'Modules updated'),
+        style: 'bg-neutral-100 text-neutral-800 border border-neutral-300',
+      };
+    case 'pricing_updated':
+      return {
+        label: tx(lang, 'Prisliste opdateret', 'Pricing updated'),
+        style: 'bg-white text-orange-600 border border-orange-500',
+      };
+    case 'billing_updated':
+    default:
+      return {
+        label: tx(lang, 'Aftale opdateret', 'Billing updated'),
+        style: 'bg-white text-neutral-900 border border-neutral-900',
+      };
+  }
 };
 
 export const parseAnyDateMs = (value: any): number | null => {
@@ -612,9 +811,10 @@ export const advanceBillingDate = (
   currentDateStr: string | undefined,
   interval: BillingInterval
 ): string => {
-  const base = currentDateStr && !Number.isNaN(Date.parse(currentDateStr))
-    ? new Date(`${currentDateStr}T00:00:00`)
-    : new Date();
+  const base =
+    currentDateStr && !Number.isNaN(Date.parse(currentDateStr))
+      ? new Date(`${currentDateStr}T00:00:00`)
+      : new Date();
   const next = new Date(base.getFullYear(), base.getMonth(), base.getDate());
   if (interval === 'yearly') {
     next.setFullYear(next.getFullYear() + 1);

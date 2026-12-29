@@ -61,6 +61,56 @@ export interface DTLBillingInfo {
   lastPaymentDate?: string;  // YYYY-MM-DD
   billingNotes?: string;
   payments?: DTLPaymentRecord[];
+
+  // B2B-fakturadata (Klub / Skole / Virksomhed)
+  companyName?: string;
+  cvrOrVat?: string;
+  eanNumber?: string;
+  invoiceEmail?: string;
+  invoiceAddress?: string;
+  poReference?: string;
+  paymentTermsDays?: number;
+
+  // Klargjort til senere Stripe-integration (Del 4)
+  stripeCustomerId?: string;
+  stripeSubscriptionId?: string;
+}
+
+// Central Prisliste (gemmes i Firestore under settings/pricing)
+export interface DTLPlanPriceEntry {
+  monthly: number;
+  yearly: number;
+}
+
+export interface DTLPricingCatalog {
+  currency: BillingCurrency;
+  plans: Partial<Record<SubscriptionLevel, DTLPlanPriceEntry>>;
+  moduleAddonsMonthly: Partial<Record<DTLModuleKey, number>>;
+  updatedAt?: any;
+  updatedByName?: string;
+}
+
+// Økonomi-auditlog (gemmes i Firestore under billingAuditLogs)
+export type DTLBillingAuditAction =
+  | 'billing_updated'
+  | 'modules_updated'
+  | 'payment_recorded'
+  | 'payment_removed'
+  | 'quick_mark_paid'
+  | 'pricing_updated';
+
+export interface DTLBillingAuditEntry {
+  id: string;
+  entityType: 'club' | 'user' | 'pricing_catalog';
+  entityId: string;
+  entityName: string;
+  action: DTLBillingAuditAction;
+  summary: string;
+  details?: string;
+  performedByUserId?: string | null;
+  performedByName: string;
+  performedByRole?: string | null;
+  createdAt?: any;
 }
 
 // Roller - Opdelt skarpt mellem DTL Interne Roller og Klub Roller

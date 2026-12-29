@@ -1,7 +1,7 @@
 // components/super-admin/FinanceTab.tsx
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   TrendingUp,
   AlertTriangle,
@@ -12,24 +12,45 @@ import {
   ArrowUpRight,
   Building2,
   User as UserIcon,
+  LayoutGrid,
+  History,
+  RefreshCw,
 } from 'lucide-react';
 import {
   DTLClub,
   DTLUser,
   DTLBillingInfo,
   DTLPaymentRecord,
+  DTLPricingCatalog,
+  DTLBillingAuditEntry,
+  DTLBillingAuditAction,
   BillingCurrency,
   PaymentStatus,
   SubscriptionLevel,
 } from '@/lib/server/data';
+import { useUser } from '@/components/UserContext';
 import { db } from '@/firebase/config';
-import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+} from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
   FeedbackMessage,
   tx,
   createDefaultBillingInfo,
+  createDefaultPricingCatalog,
+  fetchPricingCatalog,
+  logBillingAudit,
+  getBillingAuditActionBadge,
+  parseAnyDateMs,
   calculateCustomerTenure,
   calculateBillingSummary,
   formatCurrency,
@@ -38,6 +59,7 @@ import {
   advanceBillingDate,
   getFilterBtnStyle,
 } from './superAdminConfig';
+import PricingCatalogPanel from './PricingCatalogPanel';
 
 interface FinanceTabProps {
   lang: string;
@@ -50,8 +72,10 @@ interface FinanceTabProps {
   onRefreshData: () => Promise<void>;
 }
 
+type FinanceSubTab = 'overview' | 'pricing' | 'audit';
 type SegmentFilter = 'all' | 'clubs' | 'individuals';
 type BillingFilter = 'all' | 'overdue' | 'pending' | 'paid' | 'free' | 'discounted';
+type AuditFilter = 'all' | 'payments' | 'billing' | 'modules' | 'pricing';
 
 interface FinanceRow {
   id: string;
@@ -105,6 +129,21 @@ const escapeCsv = (val: string | number | undefined | null): string => {
   return str;
 };
 
+const formatAuditTimestamp = (value: any, lang: string): string => {
+  const ms = parseAnyDateMs(value);
+  if (!ms) return '—';
+  const date = new Date(ms);
+  const locale = lang === 'en' ? 'en-GB' : 'da-DK';
+  return `${date.toLocaleDateString(locale, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })} · ${date.toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+  })}`;
+};
+
 export default function FinanceTab({
   lang,
   clubs,
@@ -115,9 +154,73 @@ export default function FinanceTab({
   onFeedback,
   onRefreshData,
 }: FinanceTabProps) {
+  const { user: currentUser } = useUser();
+
+  const [activeSubTab, setActiveSubTab] = useState<FinanceSubTab>('overview');
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>('all');
   const [billingFilter, setBillingFilter] = useState<BillingFilter>('all');
   const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
+
+  // Central prisliste
+  const [pricingCatalog, setPricingCatalog] = useState<DTLPricingCatalog>(() =>
+    createDefaultPricingCatalog()
+  );
+
+  // Økonomi-auditlog
+  const [auditLogs, setAuditLogs] = useState<DTLBillingAuditEntry[]>([]);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+  const [auditLoaded, setAuditLoaded] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditFilter, setAuditFilter] = useState<AuditFilter>('all');
+
+  useEffect(() => {
+    let isMounted = true;
+    fetchPricingCatalog().then((loaded) => {
+      if (isMounted) setPricingCatalog(loaded);
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const fetchAuditLogs = useCallback(async () => {
+    setIsLoadingAudit(true);
+    setAuditError(null);
+    try {
+      const q = query(
+        collection(db, 'billingAuditLogs'),
+        orderBy('createdAt', 'desc'),
+        limit(100)
+      );
+      const snap = await getDocs(q);
+      const entries: DTLBillingAuditEntry[] = [];
+      snap.forEach((d) => {
+        entries.push({
+          id: d.id,
+          ...(d.data() as Omit<DTLBillingAuditEntry, 'id'>),
+        });
+      });
+      setAuditLogs(entries);
+      setAuditLoaded(true);
+    } catch (error) {
+      console.warn('Kunne ikke hente billingAuditLogs:', error);
+      setAuditError(
+        tx(
+          lang,
+          'Kunne ikke hente auditloggen. Tjek Firestore-rettigheder for "billingAuditLogs".',
+          'Could not load audit log. Check Firestore rules for "billingAuditLogs".'
+        )
+      );
+    } finally {
+      setIsLoadingAudit(false);
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    if (activeSubTab === 'audit' && !auditLoaded && !isLoadingAudit) {
+      fetchAuditLogs();
+    }
+  }, [activeSubTab, auditLoaded, isLoadingAudit, fetchAuditLogs]);
 
   // Saml klubber og individuelle brugere i én samlet finansiel liste
   const allRows = useMemo<FinanceRow[]>(() => {
@@ -127,6 +230,11 @@ export default function FinanceTab({
         ? {
             ...defaults,
             ...club.billing,
+            paymentTermsDays:
+              typeof club.billing.paymentTermsDays === 'number' &&
+              !Number.isNaN(club.billing.paymentTermsDays)
+                ? club.billing.paymentTermsDays
+                : defaults.paymentTermsDays,
             payments: Array.isArray(club.billing.payments) ? club.billing.payments : [],
           }
         : defaults;
@@ -169,6 +277,11 @@ export default function FinanceTab({
         ? {
             ...defaults,
             ...u.billing,
+            paymentTermsDays:
+              typeof u.billing.paymentTermsDays === 'number' &&
+              !Number.isNaN(u.billing.paymentTermsDays)
+                ? u.billing.paymentTermsDays
+                : defaults.paymentTermsDays,
             payments: Array.isArray(u.billing.payments) ? u.billing.payments : [],
           }
         : defaults;
@@ -408,6 +521,25 @@ export default function FinanceTab({
     });
   }, [allRows, segmentFilter, billingFilter]);
 
+  // Filtrerede auditlog-poster
+  const filteredAuditLogs = useMemo(() => {
+    if (auditFilter === 'all') return auditLogs;
+    return auditLogs.filter((entry) => {
+      if (auditFilter === 'payments') {
+        const payActions: DTLBillingAuditAction[] = [
+          'payment_recorded',
+          'quick_mark_paid',
+          'payment_removed',
+        ];
+        return payActions.includes(entry.action);
+      }
+      if (auditFilter === 'billing') return entry.action === 'billing_updated';
+      if (auditFilter === 'modules') return entry.action === 'modules_updated';
+      if (auditFilter === 'pricing') return entry.action === 'pricing_updated';
+      return true;
+    });
+  }, [auditLogs, auditFilter]);
+
   const handleOpenRow = (row: FinanceRow) => {
     if (row.entityType === 'club') {
       onOpenClubBilling(row.id);
@@ -416,7 +548,26 @@ export default function FinanceTab({
     }
   };
 
-  // 1-klik "Registrer betalt" direkte fra tabellen
+  const handleOpenAuditEntity = (entry: DTLBillingAuditEntry) => {
+    if (entry.entityType === 'pricing_catalog') {
+      setActiveSubTab('pricing');
+      return;
+    }
+    if (entry.entityType === 'club') {
+      if (clubs.some((c) => c.id === entry.entityId)) {
+        onOpenClubBilling(entry.entityId);
+      }
+      return;
+    }
+    if (entry.entityType === 'user') {
+      const matched = standaloneUsers.find((u) => u.id === entry.entityId);
+      if (matched) {
+        onOpenUserBilling(matched);
+      }
+    }
+  };
+
+  // 1-klik "Registrer betalt" direkte fra tabellen + auditlog
   const handleQuickMarkPaid = async (row: FinanceRow) => {
     if (!canEditBilling || markingPaidId || row.effectiveStatus === 'free') return;
 
@@ -458,6 +609,36 @@ export default function FinanceTab({
         updatedAt: serverTimestamp(),
       });
 
+      await logBillingAudit({
+        entityType: row.entityType,
+        entityId: row.id,
+        entityName: row.name,
+        action: 'quick_mark_paid',
+        summary: tx(
+          lang,
+          `Markerede betaling på ${formatCurrency(
+            newRecord.amount,
+            newRecord.currency,
+            lang
+          )} som betalt.`,
+          `Marked payment of ${formatCurrency(
+            newRecord.amount,
+            newRecord.currency,
+            lang
+          )} as paid.`
+        ),
+        details: `${tx(lang, 'Dato', 'Date')}: ${today} · ${tx(
+          lang,
+          'Næste fornyelse',
+          'Next renewal'
+        )}: ${nextDate}`,
+        performedBy: currentUser,
+      });
+
+      if (auditLoaded) {
+        await fetchAuditLogs();
+      }
+
       onFeedback({
         type: 'success',
         text: tx(
@@ -490,11 +671,16 @@ export default function FinanceTab({
     }
   };
 
-  // CSV-eksport til Excel / Dinero / e-conomic
+  // CSV-eksport til Excel / Dinero / e-conomic (inkl. B2B-fakturadata)
   const handleExportCsv = () => {
     const headers = [
       tx(lang, 'Type', 'Type'),
       tx(lang, 'Navn', 'Name'),
+      tx(lang, 'Juridisk navn', 'Legal Name'),
+      tx(lang, 'CVR / VAT', 'CVR / VAT'),
+      tx(lang, 'EAN', 'EAN'),
+      tx(lang, 'Faktura-email', 'Invoice Email'),
+      tx(lang, 'Betalingsfrist (dage)', 'Payment Terms (days)'),
       tx(lang, 'Aktiv', 'Active'),
       tx(lang, 'Abonnement', 'Plan'),
       tx(lang, 'Aftale', 'Agreement'),
@@ -514,6 +700,14 @@ export default function FinanceTab({
         ? tx(lang, 'Klub', 'Club')
         : tx(lang, 'Individuel', 'Individual'),
       row.name,
+      row.billing.companyName || '',
+      row.billing.cvrOrVat || '',
+      row.billing.eanNumber || '',
+      row.billing.invoiceEmail || '',
+      typeof row.billing.paymentTermsDays === 'number' &&
+      !Number.isNaN(row.billing.paymentTermsDays)
+        ? row.billing.paymentTermsDays
+        : 14,
       row.isActive ? tx(lang, 'Ja', 'Yes') : tx(lang, 'Nej', 'No'),
       row.subscriptionLevel,
       row.billing.arrangement === 'free_dtl_test'
@@ -549,480 +743,797 @@ export default function FinanceTab({
     URL.revokeObjectURL(url);
   };
 
+  const subTabs: {
+    id: FinanceSubTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    count?: number;
+  }[] = [
+    {
+      id: 'overview',
+      label: tx(lang, 'Oversigt', 'Overview'),
+      icon: LayoutGrid,
+      count: actionAlerts.length > 0 ? actionAlerts.length : undefined,
+    },
+    {
+      id: 'pricing',
+      label: tx(lang, 'Prisliste', 'Pricing Catalog'),
+      icon: Tag,
+    },
+    {
+      id: 'audit',
+      label: tx(lang, 'Auditlog', 'Audit Log'),
+      icon: History,
+      count: auditLoaded && auditLogs.length > 0 ? auditLogs.length : undefined,
+    },
+  ];
+
   return (
     <div className={GLOBAL_SPACING.stack}>
-      {/* EXECUTIVE KPI-OVERBLIK (4 KORT) */}
-      <div
-        className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 ${GLOBAL_SPACING.grid}`}
-      >
-        <div
-          className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className={UI_CLASSES.label}>
-              {tx(lang, 'MRR (Månedlig omsætning)', 'MRR (Monthly Revenue)')}
-            </span>
-            <TrendingUp className="w-3.5 h-3.5 text-orange-500 shrink-0" />
-          </div>
-          <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
-            {kpis.mrr.primary}
-          </div>
-          {kpis.mrr.extras.length > 0 && (
-            <div className="text-[11px] font-bold text-neutral-700">
-              + {kpis.mrr.extras.join(' · ')}
-            </div>
-          )}
-          <p className="text-[11px] text-neutral-500 mt-1.5">
-            ARR: <span className="font-bold text-neutral-800">{kpis.arr.primary}</span> ·{' '}
-            {kpis.payingCount} {tx(lang, 'betalende', 'paying')}
-          </p>
-        </div>
-
-        <div
-          className={`bg-white rounded-lg border flex flex-col justify-between ${GLOBAL_SPACING.card} ${
-            kpis.overdueCount > 0 ? 'border-orange-500' : 'border-neutral-200'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className={UI_CLASSES.label}>
-              {tx(lang, 'Forfalden betaling', 'Overdue Payments')}
-            </span>
-            <AlertTriangle className="w-3.5 h-3.5 text-orange-500 shrink-0" />
-          </div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-base 2xl:text-lg font-black text-neutral-900">
-              {kpis.overdueAmt.primary}
-            </span>
-            {kpis.overdueCount > 0 && (
-              <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-orange-500 text-white">
-                {kpis.overdueCount} {tx(lang, 'kunder', 'accounts')}
-              </span>
-            )}
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-1.5">
-            {kpis.overdueCount > 0
-              ? tx(lang, 'Kræver opfølgning hurtigst muligt', 'Requires immediate follow-up')
-              : tx(lang, 'Ingen forfaldne betalinger', 'No overdue payments')}
-          </p>
-        </div>
-
-        <div
-          className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className={UI_CLASSES.label}>
-              {tx(lang, 'Afventer betaling', 'Pending Payment')}
-            </span>
-            <Clock className="w-3.5 h-3.5 text-orange-500 shrink-0" />
-          </div>
-          <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
-            {kpis.pendingAmt.primary}
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-1.5">
-            {kpis.pendingCount}{' '}
-            {tx(lang, 'aktive kunder afventer indbetaling', 'active accounts awaiting payment')}
-          </p>
-        </div>
-
-        <div
-          className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className={UI_CLASSES.label}>
-              {tx(lang, 'DTL-testere & Rabatter', 'DTL Testers & Discounts')}
-            </span>
-            <Tag className="w-3.5 h-3.5 text-orange-500 shrink-0" />
-          </div>
-          <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
-            {kpis.freeTesterCount}{' '}
-            <span className="text-xs font-bold text-neutral-500">
-              {tx(lang, 'gratis testere', 'free testers')}
-            </span>
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-1.5">
-            {kpis.discountedCount > 0
-              ? `${kpis.discountedCount} ${tx(lang, 'med rabat', 'discounted')} (${
-                  kpis.discountMrr.primary
-                }/${tx(lang, 'md.', 'mo')})`
-              : tx(lang, 'Ingen aktive rabataftaler', 'No active discounts')}
-          </p>
+      {/* UNDERFANE-NAVIGATION */}
+      <div className="overflow-x-auto no-scrollbar">
+        <div className="inline-flex min-w-full sm:min-w-0 bg-neutral-100 rounded-lg p-1 gap-1 border border-neutral-200/80">
+          {subTabs.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeSubTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveSubTab(tab.id)}
+                className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] 2xl:text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
+                  isActive
+                    ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                    : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-200/50'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{tab.label}</span>
+                {typeof tab.count === 'number' && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[9px] font-black ${
+                      isActive
+                        ? 'bg-orange-500 text-white'
+                        : 'bg-neutral-200/80 text-neutral-600'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* INDBAKKE: KRÆVER HANDLING NU */}
-      {actionAlerts.length > 0 && (
-        <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
+      {/* UNDERFANE 1: OVERSIGT */}
+      {activeSubTab === 'overview' && (
+        <div className={GLOBAL_SPACING.stack}>
+          {/* EXECUTIVE KPI-OVERBLIK (4 KORT) */}
           <div
-            className={`border-b border-neutral-200 bg-neutral-50 flex items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
+            className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 ${GLOBAL_SPACING.grid}`}
           >
-            <div>
-              <span className={UI_CLASSES.label}>
-                {tx(lang, 'Opfølgning & Varsler', 'Follow-up & Alerts')}
-              </span>
-              <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900 flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-orange-500" />
-                {tx(lang, 'Kræver handling nu', 'Action Required')} ({actionAlerts.length})
-              </h2>
+            <div
+              className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className={UI_CLASSES.label}>
+                  {tx(lang, 'MRR (Månedlig omsætning)', 'MRR (Monthly Revenue)')}
+                </span>
+                <TrendingUp className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+              </div>
+              <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
+                {kpis.mrr.primary}
+              </div>
+              {kpis.mrr.extras.length > 0 && (
+                <div className="text-[11px] font-bold text-neutral-700">
+                  + {kpis.mrr.extras.join(' · ')}
+                </div>
+              )}
+              <p className="text-[11px] text-neutral-500 mt-1.5">
+                ARR: <span className="font-bold text-neutral-800">{kpis.arr.primary}</span> ·{' '}
+                {kpis.payingCount} {tx(lang, 'betalende', 'paying')}
+              </p>
+            </div>
+
+            <div
+              className={`bg-white rounded-lg border flex flex-col justify-between ${GLOBAL_SPACING.card} ${
+                kpis.overdueCount > 0 ? 'border-orange-500' : 'border-neutral-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className={UI_CLASSES.label}>
+                  {tx(lang, 'Forfalden betaling', 'Overdue Payments')}
+                </span>
+                <AlertTriangle className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+              </div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-base 2xl:text-lg font-black text-neutral-900">
+                  {kpis.overdueAmt.primary}
+                </span>
+                {kpis.overdueCount > 0 && (
+                  <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-orange-500 text-white">
+                    {kpis.overdueCount} {tx(lang, 'kunder', 'accounts')}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-neutral-500 mt-1.5">
+                {kpis.overdueCount > 0
+                  ? tx(
+                      lang,
+                      'Kræver opfølgning hurtigst muligt',
+                      'Requires immediate follow-up'
+                    )
+                  : tx(lang, 'Ingen forfaldne betalinger', 'No overdue payments')}
+              </p>
+            </div>
+
+            <div
+              className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className={UI_CLASSES.label}>
+                  {tx(lang, 'Afventer betaling', 'Pending Payment')}
+                </span>
+                <Clock className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+              </div>
+              <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
+                {kpis.pendingAmt.primary}
+              </div>
+              <p className="text-[11px] text-neutral-500 mt-1.5">
+                {kpis.pendingCount}{' '}
+                {tx(
+                  lang,
+                  'aktive kunder afventer indbetaling',
+                  'active accounts awaiting payment'
+                )}
+              </p>
+            </div>
+
+            <div
+              className={`bg-white rounded-lg border border-neutral-200 flex flex-col justify-between ${GLOBAL_SPACING.card}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className={UI_CLASSES.label}>
+                  {tx(lang, 'DTL-testere & Rabatter', 'DTL Testers & Discounts')}
+                </span>
+                <Tag className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+              </div>
+              <div className="mt-1 text-base 2xl:text-lg font-black text-neutral-900">
+                {kpis.freeTesterCount}{' '}
+                <span className="text-xs font-bold text-neutral-500">
+                  {tx(lang, 'gratis testere', 'free testers')}
+                </span>
+              </div>
+              <p className="text-[11px] text-neutral-500 mt-1.5">
+                {kpis.discountedCount > 0
+                  ? `${kpis.discountedCount} ${tx(lang, 'med rabat', 'discounted')} (${
+                      kpis.discountMrr.primary
+                    }/${tx(lang, 'md.', 'mo')})`
+                  : tx(lang, 'Ingen aktive rabataftaler', 'No active discounts')}
+              </p>
             </div>
           </div>
 
-          <div className="divide-y divide-neutral-100">
-            {actionAlerts.map((alert) => (
+          {/* INDBAKKE: KRÆVER HANDLING NU */}
+          {actionAlerts.length > 0 && (
+            <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
               <div
-                key={alert.id}
-                onClick={() => handleOpenRow(alert.row)}
-                className={`${GLOBAL_SPACING.card} flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-neutral-50 transition-colors cursor-pointer`}
+                className={`border-b border-neutral-200 bg-neutral-50 flex items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
               >
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span
-                    className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded shrink-0 ${
-                      alert.severity === 'high'
-                        ? 'bg-orange-500 text-white'
-                        : 'bg-white text-neutral-900 border border-neutral-900'
-                    }`}
-                  >
-                    {alert.badge}
+                <div>
+                  <span className={UI_CLASSES.label}>
+                    {tx(lang, 'Opfølgning & Varsler', 'Follow-up & Alerts')}
                   </span>
-                  <span className="text-xs font-bold text-neutral-900 truncate">
-                    {alert.row.name}
-                  </span>
-                  <span className="text-[11px] text-neutral-500">{alert.detail}</span>
-                </div>
-
-                <div
-                  className="flex items-center gap-2 shrink-0"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {canEditBilling &&
-                    alert.row.effectiveStatus !== 'free' &&
-                    alert.row.summary.netPeriodPrice > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => handleQuickMarkPaid(alert.row)}
-                        disabled={markingPaidId === alert.row.id}
-                        className="h-7 inline-flex items-center gap-1 px-2.5 rounded-md bg-black hover:bg-neutral-900 text-white text-[9px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
-                      >
-                        <Check className="w-3 h-3 text-orange-500" strokeWidth={3} />
-                        <span>
-                          {markingPaidId === alert.row.id
-                            ? tx(lang, 'Gemmer...', 'Saving...')
-                            : tx(lang, 'Marker betalt', 'Mark Paid')}
-                        </span>
-                      </button>
-                    )}
-                  <button
-                    type="button"
-                    onClick={() => handleOpenRow(alert.row)}
-                    className="h-7 inline-flex items-center gap-1 px-2.5 rounded-md border border-neutral-900 bg-white hover:bg-neutral-100 text-neutral-900 text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
-                  >
-                    <span>{tx(lang, 'Åbn', 'Open')}</span>
-                    <ArrowUpRight className="w-3 h-3 text-orange-500" />
-                  </button>
+                  <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-orange-500" />
+                    {tx(lang, 'Kræver handling nu', 'Action Required')} (
+                    {actionAlerts.length})
+                  </h2>
                 </div>
               </div>
-            ))}
-          </div>
-        </div>
-      )}
 
-      {/* SAMLET KUNDETABEL (KLUBBER + INDIVIDUELLE) */}
-      <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
-        <div
-          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col xl:flex-row xl:items-center justify-between ${GLOBAL_SPACING.grid} ${GLOBAL_SPACING.card}`}
-        >
-          <div>
-            <span className={UI_CLASSES.label}>
-              {tx(lang, 'Samlet Debitor- & Licensoversigt', 'Unified Billing & License Ledger')}
-            </span>
-            <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
-              {tx(lang, 'Alle Kunder', 'All Accounts')} ({filteredRows.length})
-            </h2>
-          </div>
+              <div className="divide-y divide-neutral-100">
+                {actionAlerts.map((alert) => (
+                  <div
+                    key={alert.id}
+                    onClick={() => handleOpenRow(alert.row)}
+                    className={`${GLOBAL_SPACING.card} flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-neutral-50 transition-colors cursor-pointer`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span
+                        className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded shrink-0 ${
+                          alert.severity === 'high'
+                            ? 'bg-orange-500 text-white'
+                            : 'bg-white text-neutral-900 border border-neutral-900'
+                        }`}
+                      >
+                        {alert.badge}
+                      </span>
+                      <span className="text-xs font-bold text-neutral-900 truncate">
+                        {alert.row.name}
+                      </span>
+                      <span className="text-[11px] text-neutral-500">
+                        {alert.detail}
+                      </span>
+                    </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Segment-skift */}
-            <div className="inline-flex bg-neutral-200/70 rounded-md p-0.5 gap-0.5">
+                    <div
+                      className="flex items-center gap-2 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {canEditBilling &&
+                        alert.row.effectiveStatus !== 'free' &&
+                        alert.row.summary.netPeriodPrice > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickMarkPaid(alert.row)}
+                            disabled={markingPaidId === alert.row.id}
+                            className="h-7 inline-flex items-center gap-1 px-2.5 rounded-md bg-black hover:bg-neutral-900 text-white text-[9px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3 text-orange-500" strokeWidth={3} />
+                            <span>
+                              {markingPaidId === alert.row.id
+                                ? tx(lang, 'Gemmer...', 'Saving...')
+                                : tx(lang, 'Marker betalt', 'Mark Paid')}
+                            </span>
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRow(alert.row)}
+                        className="h-7 inline-flex items-center gap-1 px-2.5 rounded-md border border-neutral-900 bg-white hover:bg-neutral-100 text-neutral-900 text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                      >
+                        <span>{tx(lang, 'Åbn', 'Open')}</span>
+                        <ArrowUpRight className="w-3 h-3 text-orange-500" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* SAMLET KUNDETABEL (KLUBBER + INDIVIDUELLE) */}
+          <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
+            <div
+              className={`border-b border-neutral-200 bg-neutral-50 flex flex-col xl:flex-row xl:items-center justify-between ${GLOBAL_SPACING.grid} ${GLOBAL_SPACING.card}`}
+            >
+              <div>
+                <span className={UI_CLASSES.label}>
+                  {tx(
+                    lang,
+                    'Samlet Debitor- & Licensoversigt',
+                    'Unified Billing & License Ledger'
+                  )}
+                </span>
+                <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
+                  {tx(lang, 'Alle Kunder', 'All Accounts')} ({filteredRows.length})
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Segment-skift */}
+                <div className="inline-flex bg-neutral-200/70 rounded-md p-0.5 gap-0.5">
+                  {(
+                    [
+                      { id: 'all', label: tx(lang, 'Alle', 'All') },
+                      { id: 'clubs', label: tx(lang, 'Klubber', 'Clubs') },
+                      {
+                        id: 'individuals',
+                        label: tx(lang, 'Individuelle', 'Individuals'),
+                      },
+                    ] as const
+                  ).map((seg) => (
+                    <button
+                      key={seg.id}
+                      type="button"
+                      onClick={() => setSegmentFilter(seg.id)}
+                      className={`px-2.5 py-1 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                        segmentFilter === seg.id
+                          ? 'bg-white text-orange-600 shadow-sm'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      {seg.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* CSV-eksport */}
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-900 bg-white hover:bg-black hover:text-white text-neutral-900 text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5 text-orange-500" />
+                  <span>{tx(lang, 'Eksporter CSV', 'Export CSV')}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Status-filterknapper */}
+            <div
+              className={`border-b border-neutral-100 bg-white flex flex-wrap items-center gap-1.5 ${GLOBAL_SPACING.card}`}
+            >
               {(
                 [
-                  { id: 'all', label: tx(lang, 'Alle', 'All') },
-                  { id: 'clubs', label: tx(lang, 'Klubber', 'Clubs') },
-                  { id: 'individuals', label: tx(lang, 'Individuelle', 'Individuals') },
+                  { id: 'all', label: tx(lang, 'Alle aftaler', 'All agreements') },
+                  { id: 'overdue', label: tx(lang, 'Forfaldne', 'Overdue') },
+                  {
+                    id: 'pending',
+                    label: tx(lang, 'Afventer betaling', 'Pending'),
+                  },
+                  { id: 'paid', label: tx(lang, 'Betalt', 'Paid') },
+                  {
+                    id: 'free',
+                    label: tx(lang, 'Gratis (DTL-test)', 'Free (DTL Test)'),
+                  },
+                  { id: 'discounted', label: tx(lang, 'Med rabat', 'Discounted') },
                 ] as const
-              ).map((seg) => (
+              ).map((f) => (
                 <button
-                  key={seg.id}
+                  key={f.id}
                   type="button"
-                  onClick={() => setSegmentFilter(seg.id)}
-                  className={`px-2.5 py-1 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                    segmentFilter === seg.id
-                      ? 'bg-white text-orange-600 shadow-sm'
-                      : 'text-neutral-600 hover:text-neutral-900'
-                  }`}
+                  onClick={() => setBillingFilter(f.id)}
+                  className={getFilterBtnStyle(billingFilter === f.id)}
                 >
-                  {seg.label}
+                  {f.label}
                 </button>
               ))}
             </div>
 
-            {/* CSV-eksport */}
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              className="h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-900 bg-white hover:bg-black hover:text-white text-neutral-900 text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5 text-orange-500" />
-              <span>{tx(lang, 'Eksporter CSV', 'Export CSV')}</span>
-            </button>
-          </div>
-        </div>
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-neutral-200">
+                <thead className="bg-white">
+                  <tr>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Kunde', 'Customer')}
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Pakke & Aftale', 'Plan & Agreement')}
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Pris (Netto)', 'Net Price')}
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Kundetid', 'Tenure')}
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Næste dato / Slut', 'Next Date / End')}
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      Status
+                    </th>
+                    <th
+                      className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                    >
+                      {tx(lang, 'Handling', 'Action')}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="bg-white divide-y divide-neutral-100">
+                  {filteredRows.map((row) => {
+                    const statusBadge = getPaymentStatusBadge(
+                      row.effectiveStatus,
+                      lang
+                    );
+                    const keyDate =
+                      row.effectiveStatus === 'free'
+                        ? row.billing.freeUntilDate
+                        : row.billing.nextBillingDate;
 
-        {/* Status-filterknapper */}
-        <div
-          className={`border-b border-neutral-100 bg-white flex flex-wrap items-center gap-1.5 ${GLOBAL_SPACING.card}`}
-        >
-          {(
-            [
-              { id: 'all', label: tx(lang, 'Alle aftaler', 'All agreements') },
-              { id: 'overdue', label: tx(lang, 'Forfaldne', 'Overdue') },
-              { id: 'pending', label: tx(lang, 'Afventer betaling', 'Pending') },
-              { id: 'paid', label: tx(lang, 'Betalt', 'Paid') },
-              { id: 'free', label: tx(lang, 'Gratis (DTL-test)', 'Free (DTL Test)') },
-              { id: 'discounted', label: tx(lang, 'Med rabat', 'Discounted') },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setBillingFilter(f.id)}
-              className={getFilterBtnStyle(billingFilter === f.id)}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
+                    return (
+                      <tr
+                        key={`${row.entityType}_${row.id}`}
+                        onClick={() => handleOpenRow(row)}
+                        className={`hover:bg-neutral-50 transition-colors cursor-pointer group ${
+                          !row.isActive ? 'opacity-60' : ''
+                        }`}
+                      >
+                        <td className={GLOBAL_SPACING.cell}>
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 rounded-md bg-neutral-100 border border-neutral-200 flex items-center justify-center overflow-hidden shrink-0">
+                              {row.photoUrl ? (
+                                <img
+                                  src={row.photoUrl}
+                                  alt={row.name}
+                                  className={`w-full h-full ${
+                                    row.entityType === 'club'
+                                      ? 'object-contain p-0.5 bg-white'
+                                      : 'object-cover'
+                                  }`}
+                                />
+                              ) : row.entityType === 'club' ? (
+                                <Building2 className="w-4 h-4 text-neutral-400" />
+                              ) : (
+                                <UserIcon className="w-4 h-4 text-neutral-400" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-bold text-neutral-900 group-hover:text-orange-600 transition-colors truncate">
+                                  {row.name}
+                                </span>
+                                {!row.isActive && (
+                                  <span className="px-1.5 py-0.2 text-[8px] font-bold uppercase rounded bg-neutral-100 text-neutral-500 border border-neutral-200">
+                                    {tx(lang, 'Inaktiv', 'Inactive')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-neutral-500 truncate">
+                                {row.entityType === 'club'
+                                  ? tx(lang, 'Klub', 'Club')
+                                  : tx(lang, 'Individuel', 'Individual')}
+                                {row.subtitle ? ` · ${row.subtitle}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
 
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-neutral-200">
-            <thead className="bg-white">
-              <tr>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Kunde', 'Customer')}
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Pakke & Aftale', 'Plan & Agreement')}
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Pris (Netto)', 'Net Price')}
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Kundetid', 'Tenure')}
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Næste dato / Slut', 'Next Date / End')}
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  Status
-                </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Handling', 'Action')}
-                </th>
-              </tr>
-            </thead>
-            <tbody className="bg-white divide-y divide-neutral-100">
-              {filteredRows.map((row) => {
-                const statusBadge = getPaymentStatusBadge(row.effectiveStatus, lang);
-                const keyDate =
-                  row.effectiveStatus === 'free'
-                    ? row.billing.freeUntilDate
-                    : row.billing.nextBillingDate;
-
-                return (
-                  <tr
-                    key={`${row.entityType}_${row.id}`}
-                    onClick={() => handleOpenRow(row)}
-                    className={`hover:bg-neutral-50 transition-colors cursor-pointer group ${
-                      !row.isActive ? 'opacity-60' : ''
-                    }`}
-                  >
-                    <td className={GLOBAL_SPACING.cell}>
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-md bg-neutral-100 border border-neutral-200 flex items-center justify-center overflow-hidden shrink-0">
-                          {row.photoUrl ? (
-                            <img
-                              src={row.photoUrl}
-                              alt={row.name}
-                              className={`w-full h-full ${
-                                row.entityType === 'club'
-                                  ? 'object-contain p-0.5 bg-white'
-                                  : 'object-cover'
-                              }`}
-                            />
-                          ) : row.entityType === 'club' ? (
-                            <Building2 className="w-4 h-4 text-neutral-400" />
-                          ) : (
-                            <UserIcon className="w-4 h-4 text-neutral-400" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-bold text-neutral-900 group-hover:text-orange-600 transition-colors truncate">
-                              {row.name}
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-white text-neutral-900 border border-neutral-900">
+                              {row.subscriptionLevel}
                             </span>
-                            {!row.isActive && (
-                              <span className="px-1.5 py-0.2 text-[8px] font-bold uppercase rounded bg-neutral-100 text-neutral-500 border border-neutral-200">
-                                {tx(lang, 'Inaktiv', 'Inactive')}
+                            {row.hasDiscount && (
+                              <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded bg-neutral-100 text-neutral-700 border border-neutral-200">
+                                {tx(lang, 'Rabat', 'Discount')}
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-neutral-500 truncate">
-                            {row.entityType === 'club'
-                              ? tx(lang, 'Klub', 'Club')
-                              : tx(lang, 'Individuel', 'Individual')}
-                            {row.subtitle ? ` · ${row.subtitle}` : ''}
+                          <div className="text-[10px] text-neutral-500 mt-0.5">
+                            {row.effectiveStatus === 'free'
+                              ? row.billing.freeReason ||
+                                tx(lang, 'Tester for DTL', 'DTL Tester')
+                              : row.billing.billingInterval === 'yearly'
+                              ? tx(lang, 'Årlig fakturering', 'Yearly billing')
+                              : tx(lang, 'Månedlig fakturering', 'Monthly billing')}
                           </div>
-                        </div>
-                      </div>
-                    </td>
+                        </td>
 
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-white text-neutral-900 border border-neutral-900">
-                          {row.subscriptionLevel}
-                        </span>
-                        {row.hasDiscount && (
-                          <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded bg-neutral-100 text-neutral-700 border border-neutral-200">
-                            {tx(lang, 'Rabat', 'Discount')}
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          <div className="text-xs font-black text-neutral-900">
+                            {formatCurrency(
+                              row.summary.netPeriodPrice,
+                              row.billing.currency,
+                              lang
+                            )}
+                            {!row.summary.isFree && (
+                              <span className="text-[10px] font-normal text-neutral-500 ml-1">
+                                /
+                                {row.billing.billingInterval === 'yearly'
+                                  ? tx(lang, 'år', 'yr')
+                                  : tx(lang, 'md.', 'mo')}
+                              </span>
+                            )}
+                          </div>
+                          {!row.summary.isFree &&
+                            row.billing.billingInterval === 'yearly' && (
+                              <div className="text-[10px] text-neutral-500">
+                                MRR:{' '}
+                                {formatCurrency(
+                                  row.summary.monthlyEquivalent,
+                                  row.billing.currency,
+                                  lang
+                                )}
+                              </div>
+                            )}
+                        </td>
+
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          <div className="text-xs font-semibold text-neutral-900">
+                            {row.tenure.label}
+                          </div>
+                          <div className="text-[10px] text-neutral-500">
+                            {row.tenure.sinceDateLabel}
+                          </div>
+                        </td>
+
+                        <td
+                          className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-xs text-neutral-700`}
+                        >
+                          {keyDate || <span className="text-neutral-400">—</span>}
+                        </td>
+
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          <span
+                            className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${statusBadge.style}`}
+                          >
+                            {statusBadge.label}
                           </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-neutral-500 mt-0.5">
-                        {row.effectiveStatus === 'free'
-                          ? row.billing.freeReason ||
-                            tx(lang, 'Tester for DTL', 'DTL Tester')
-                          : row.billing.billingInterval === 'yearly'
-                          ? tx(lang, 'Årlig fakturering', 'Yearly billing')
-                          : tx(lang, 'Månedlig fakturering', 'Monthly billing')}
-                      </div>
-                    </td>
+                        </td>
 
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <div className="text-xs font-black text-neutral-900">
-                        {formatCurrency(
-                          row.summary.netPeriodPrice,
-                          row.billing.currency,
-                          lang
-                        )}
-                        {!row.summary.isFree && (
-                          <span className="text-[10px] font-normal text-neutral-500 ml-1">
-                            /
-                            {row.billing.billingInterval === 'yearly'
-                              ? tx(lang, 'år', 'yr')
-                              : tx(lang, 'md.', 'mo')}
-                          </span>
-                        )}
-                      </div>
-                      {!row.summary.isFree && row.billing.billingInterval === 'yearly' && (
-                        <div className="text-[10px] text-neutral-500">
-                          MRR:{' '}
-                          {formatCurrency(
-                            row.summary.monthlyEquivalent,
-                            row.billing.currency,
-                            lang
-                          )}
-                        </div>
-                      )}
-                    </td>
-
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <div className="text-xs font-semibold text-neutral-900">
-                        {row.tenure.label}
-                      </div>
-                      <div className="text-[10px] text-neutral-500">
-                        {row.tenure.sinceDateLabel}
-                      </div>
-                    </td>
-
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-xs text-neutral-700`}>
-                      {keyDate || <span className="text-neutral-400">—</span>}
-                    </td>
-
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <span
-                        className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${statusBadge.style}`}
-                      >
-                        {statusBadge.label}
-                      </span>
-                    </td>
-
-                    <td
-                      className={`${GLOBAL_SPACING.cell} text-right whitespace-nowrap`}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="inline-flex items-center gap-1.5">
-                        {canEditBilling &&
-                          row.isActive &&
-                          row.effectiveStatus !== 'free' &&
-                          row.effectiveStatus !== 'paid' && (
+                        <td
+                          className={`${GLOBAL_SPACING.cell} text-right whitespace-nowrap`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1.5">
+                            {canEditBilling &&
+                              row.isActive &&
+                              row.effectiveStatus !== 'free' &&
+                              row.effectiveStatus !== 'paid' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickMarkPaid(row)}
+                                  disabled={markingPaidId === row.id}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black hover:bg-neutral-900 text-white text-[9px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+                                >
+                                  <Check
+                                    className="w-3 h-3 text-orange-500"
+                                    strokeWidth={3}
+                                  />
+                                  <span>
+                                    {markingPaidId === row.id
+                                      ? tx(lang, 'Gemmer...', 'Saving...')
+                                      : tx(lang, 'Betalt', 'Paid')}
+                                  </span>
+                                </button>
+                              )}
                             <button
                               type="button"
-                              onClick={() => handleQuickMarkPaid(row)}
-                              disabled={markingPaidId === row.id}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black hover:bg-neutral-900 text-white text-[9px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+                              onClick={() => handleOpenRow(row)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-900 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
                             >
-                              <Check className="w-3 h-3 text-orange-500" strokeWidth={3} />
-                              <span>
-                                {markingPaidId === row.id
-                                  ? tx(lang, 'Gemmer...', 'Saving...')
-                                  : tx(lang, 'Betalt', 'Paid')}
-                              </span>
+                              <span>{tx(lang, 'Økonomi', 'Billing')}</span>
+                              <ArrowUpRight className="w-3 h-3 text-orange-500" />
                             </button>
-                          )}
-                        <button
-                          type="button"
-                          onClick={() => handleOpenRow(row)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-900 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
-                        >
-                          <span>{tx(lang, 'Økonomi', 'Billing')}</span>
-                          <ArrowUpRight className="w-3 h-3 text-orange-500" />
-                        </button>
-                      </div>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+
+                  {filteredRows.length === 0 && (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
+                      >
+                        {tx(
+                          lang,
+                          'Ingen kunder matcher det valgte økonomi-filter.',
+                          'No accounts match the selected finance filter.'
+                        )}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* UNDERFANE 2: CENTRAL PRISLISTE */}
+      {activeSubTab === 'pricing' && (
+        <PricingCatalogPanel
+          catalog={pricingCatalog}
+          lang={lang}
+          canEdit={canEditBilling}
+          onSaved={(nextCatalog) => {
+            setPricingCatalog(nextCatalog);
+            if (auditLoaded) {
+              fetchAuditLogs();
+            }
+          }}
+          onFeedback={onFeedback}
+        />
+      )}
+
+      {/* UNDERFANE 3: ØKONOMI-AUDITLOG */}
+      {activeSubTab === 'audit' && (
+        <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
+          <div
+            className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${GLOBAL_SPACING.card}`}
+          >
+            <div>
+              <span className={UI_CLASSES.label}>
+                {tx(lang, 'Sporbarhed & Sikkerhed', 'Traceability & Governance')}
+              </span>
+              <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900 flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-orange-500" />
+                {tx(lang, 'Økonomi-auditlog', 'Billing Audit Log')} (
+                {filteredAuditLogs.length})
+              </h2>
+            </div>
+
+            <button
+              type="button"
+              onClick={fetchAuditLogs}
+              disabled={isLoadingAudit}
+              className="self-start sm:self-auto h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-900 bg-white hover:bg-black hover:text-white text-neutral-900 text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-orange-500 ${
+                  isLoadingAudit ? 'animate-spin' : ''
+                }`}
+              />
+              <span>{tx(lang, 'Opdater', 'Refresh')}</span>
+            </button>
+          </div>
+
+          <div
+            className={`border-b border-neutral-100 bg-white flex flex-wrap items-center gap-1.5 ${GLOBAL_SPACING.card}`}
+          >
+            {(
+              [
+                { id: 'all', label: tx(lang, 'Alle hændelser', 'All events') },
+                { id: 'payments', label: tx(lang, 'Betalinger', 'Payments') },
+                { id: 'billing', label: tx(lang, 'Aftaler & B2B', 'Agreements & B2B') },
+                { id: 'modules', label: tx(lang, 'Moduler', 'Modules') },
+                { id: 'pricing', label: tx(lang, 'Prisliste', 'Pricing') },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setAuditFilter(f.id)}
+                className={getFilterBtnStyle(auditFilter === f.id)}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {auditError && (
+            <div
+              className={`${GLOBAL_SPACING.card} border-b border-orange-200 bg-orange-50 text-xs font-medium text-neutral-900 flex items-center gap-2`}
+            >
+              <AlertTriangle className="w-4 h-4 text-orange-500 shrink-0" />
+              <span>{auditError}</span>
+            </div>
+          )}
+
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-neutral-200">
+              <thead className="bg-white">
+                <tr>
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Tidspunkt', 'Timestamp')}
+                  </th>
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Handling', 'Action')}
+                  </th>
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Kunde / Område', 'Account / Area')}
+                  </th>
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Ændring', 'Change')}
+                  </th>
+                  <th
+                    className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
+                  >
+                    {tx(lang, 'Udført af', 'Performed By')}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="bg-white divide-y divide-neutral-100">
+                {isLoadingAudit && filteredAuditLogs.length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
+                    >
+                      {tx(lang, 'Henter auditlog...', 'Loading audit log...')}
                     </td>
                   </tr>
-                );
-              })}
+                )}
 
-              {filteredRows.length === 0 && (
-                <tr>
-                  <td
-                    colSpan={7}
-                    className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
-                  >
-                    {tx(
-                      lang,
-                      'Ingen kunder matcher det valgte økonomi-filter.',
-                      'No accounts match the selected finance filter.'
-                    )}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                {!isLoadingAudit &&
+                  filteredAuditLogs.map((entry) => {
+                    const badge = getBillingAuditActionBadge(entry.action, lang);
+                    const isClickable =
+                      entry.entityType === 'pricing_catalog' ||
+                      (entry.entityType === 'club' &&
+                        clubs.some((c) => c.id === entry.entityId)) ||
+                      (entry.entityType === 'user' &&
+                        standaloneUsers.some((u) => u.id === entry.entityId));
+
+                    return (
+                      <tr
+                        key={entry.id}
+                        className="hover:bg-neutral-50 transition-colors"
+                      >
+                        <td
+                          className={`${GLOBAL_SPACING.cell} text-[11px] font-medium text-neutral-600 whitespace-nowrap`}
+                        >
+                          {formatAuditTimestamp(entry.createdAt, lang)}
+                        </td>
+
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          <span
+                            className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${badge.style}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+
+                        <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                          {isClickable ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAuditEntity(entry)}
+                              className="inline-flex items-center gap-1 text-xs font-bold text-neutral-900 hover:text-orange-600 transition-colors cursor-pointer"
+                            >
+                              <span>{entry.entityName}</span>
+                              <ArrowUpRight className="w-3 h-3 text-orange-500" />
+                            </button>
+                          ) : (
+                            <span className="text-xs font-bold text-neutral-700">
+                              {entry.entityName}
+                            </span>
+                          )}
+                          <div className="text-[10px] text-neutral-500">
+                            {entry.entityType === 'pricing_catalog'
+                              ? tx(lang, 'Systemprisliste', 'System catalog')
+                              : entry.entityType === 'club'
+                              ? tx(lang, 'Klub', 'Club')
+                              : tx(lang, 'Individuel', 'Individual')}
+                          </div>
+                        </td>
+
+                        <td className={`${GLOBAL_SPACING.cell} min-w-[220px]`}>
+                          <div className="text-xs font-semibold text-neutral-900">
+                            {entry.summary}
+                          </div>
+                          {entry.details && (
+                            <div className="text-[11px] text-neutral-500 mt-0.5">
+                              {entry.details}
+                            </div>
+                          )}
+                        </td>
+
+                        <td
+                          className={`${GLOBAL_SPACING.cell} text-xs text-neutral-700 whitespace-nowrap`}
+                        >
+                          {entry.performedByName || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+
+                {!isLoadingAudit &&
+                  !auditError &&
+                  filteredAuditLogs.length === 0 && (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
+                      >
+                        {tx(
+                          lang,
+                          'Ingen ændringer registreret i auditloggen endnu.',
+                          'No changes recorded in the audit log yet.'
+                        )}
+                      </td>
+                    </tr>
+                  )}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

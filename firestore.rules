@@ -156,10 +156,12 @@ service cloud.firestore {
       // Kun roller med canManageClubs må oprette klubber
       allow create: if hasDtlPerm('canManageClubs');
 
-      // canManageClubs må opdatere hele klubben; CFO/økonomi må kun ændre abonnement
+      // canManageClubs må opdatere hele klubben; CFO/økonomi må ændre abonnement, økonomi og moduler
       allow update: if hasDtlPerm('canManageClubs')
         || (hasDtlPerm('canViewFinances')
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscriptionLevel', 'updatedAt']));
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'subscriptionLevel', 'billing', 'moduleAccess', 'updatedAt'
+            ]));
 
       // To-trins sletning: En klub kan kun slettes permanent, hvis den allerede er inaktiv
       allow delete: if hasDtlPerm('canManageClubs')
@@ -226,7 +228,7 @@ service cloud.firestore {
       // 1. Ejer må alt
       // 2. Bruger må redigere egne sikre kontaktfelter (men ALDRIG rolle, klub, abonnement eller rettigheder)
       // 3. DTL-stab redigeres kun med canManageDTLStaff (beskytter Ejer-kontoen)
-      // 4. Øvrige brugere: canManageUsers, abonnements-skift (canViewFinances/canManageClubs) eller egen Klub-Admin
+      // 4. Øvrige brugere: canManageUsers, økonomi/abonnement (canViewFinances/canManageClubs) eller egen Klub-Admin
       allow update: if isOwner()
         || (isActiveUser()
             && (userId == request.auth.uid || resource.data.get('authUid', '') == request.auth.uid)
@@ -244,7 +246,9 @@ service cloud.firestore {
                   && (
                     hasDtlPerm('canManageUsers')
                     || ((hasDtlPerm('canViewFinances') || hasDtlPerm('canManageClubs'))
-                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscriptionLevel', 'updatedAt']))
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'subscriptionLevel', 'billing', 'moduleAccess', 'updatedAt'
+                        ]))
                     || (isClubAdminFor(resource.data.get('clubId', null))
                         && request.resource.data.get('clubId', null) == resource.data.get('clubId', null)
                         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -330,7 +334,23 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 6. STANDARDLÅS: ALT ANDET AFVISES
+    // 6. SETTINGS & BILLING AUDIT LOGS (Central Prisliste & Økonomi-auditlog)
+    // =========================================================================
+    match /settings/pricing {
+      // Kun DTL-stab med økonomi- eller klubrettighed (inkl. Ejer) kan læse og opdatere prislisten
+      allow read, write: if hasDtlPerm('canViewFinances') || hasDtlPerm('canManageClubs');
+    }
+
+    match /billingAuditLogs/{logId} {
+      // Kun økonomi-berettigede (inkl. Ejer/CEO/CFO/Admin/Sales) kan læse auditloggen
+      // Historikken er uforanderlig: poster kan kun oprettes, ikke ændres eller slettes
+      allow read: if hasDtlPerm('canViewFinances');
+      allow create: if hasDtlPerm('canViewFinances') || hasDtlPerm('canManageClubs');
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 7. STANDARDLÅS: ALT ANDET AFVISES
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;
