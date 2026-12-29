@@ -38,6 +38,7 @@ export default function RootLayout({
     pathname.includes('/dashboard') || 
     pathname.includes('/trainer') || 
     pathname.includes('/super-admin') || // Denne fjerner overlappet på den nye side
+    pathname.includes('/club') ||
     pathname.includes('/calendar') || 
     pathname.includes('/analysis') || 
     pathname.includes('/comms') || 

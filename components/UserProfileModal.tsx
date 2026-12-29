@@ -18,7 +18,7 @@ import {
   Sliders,
   KeyRound,
 } from 'lucide-react';
-import { DTLUser } from '@/lib/server/data';
+import { DTLUser, UserRole } from '@/lib/server/data';
 import { db } from '@/firebase/config';
 import { sendUserPasswordReset } from '@/firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
@@ -26,12 +26,25 @@ import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 
 // --- ÉN GLOBAL SPACING-REGEL ---
 const MODAL_SPACING = {
-  header: 'px-4 py-3 2xl:px-5 2xl:py-4',
+  header: 'px-4 py-1.5 2xl:px-5 2xl:py-2',
   body: 'p-4 2xl:p-5',
   stack: 'space-y-4',
   grid: 'gap-3 2xl:gap-4',
   card: 'p-3 2xl:p-4',
 } as const;
+
+const DTL_INTERNAL_ROLES: UserRole[] = [
+  UserRole.DTLOwner,
+  UserRole.DTLCEO,
+  UserRole.DTLCFO,
+  UserRole.DTLAdmin,
+  UserRole.Developer,
+  UserRole.Tester,
+  UserRole.DTLSupport,
+  UserRole.DTLSales,
+  UserRole.DTLContent,
+  UserRole.CustomRole,
+];
 
 const COUNTRIES = [
   { code: 'DK', da: 'Danmark', en: 'Denmark' },
@@ -133,6 +146,13 @@ export default function UserProfileModal({
   }, [isOpen, targetUser]);
 
   if (!isOpen || !targetUser) return null;
+
+  const isDtlEmployee =
+    targetUser.isDTLStaff === true ||
+    targetUser.isOwner === true ||
+    DTL_INTERNAL_ROLES.includes(targetUser.role);
+
+  const resolvedClubName = clubName || targetUser.clubName;
 
   const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -297,6 +317,14 @@ export default function UserProfileModal({
   const displayRole =
     roleDisplayLabel || (targetUser.role ? targetUser.role.replace(/_/g, ' ') : '');
 
+  const showDtlLogoInTopbar =
+    mode !== 'self' && (isDtlEmployee || !resolvedClubName);
+
+  const topbarTitle =
+    mode === 'self'
+      ? tx('Min Profil', 'My Profile')
+      : resolvedClubName || 'Down The Line';
+
   const labelStyle =
     'text-[9px] font-bold text-neutral-500 uppercase mb-1 block tracking-tight';
   const inputStyle =
@@ -311,20 +339,21 @@ export default function UserProfileModal({
         className="bg-white rounded-xl max-w-2xl w-full shadow-2xl border border-neutral-200 max-h-[92vh] flex flex-col overflow-hidden font-sans"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* TOPBAR */}
+        {/* TOPBAR (DTL-logo i stedet for teksten Down The Line) */}
         <div
           className={`flex items-center justify-between border-b border-neutral-200 bg-neutral-50 shrink-0 ${MODAL_SPACING.header}`}
         >
-          <div>
-            <span className={labelStyle}>
-              {mode === 'admin'
-                ? tx('Down The Line · Brugerkort', 'Down The Line · User Profile Card')
-                : tx('Min Profil · Adressekort', 'My Profile · Contact Card')}
-            </span>
+          {showDtlLogoInTopbar ? (
+            <img
+              src="/images/logo.png"
+              alt="Down The Line"
+              className="h-14 sm:h-15 w-auto object-contain"
+            />
+          ) : (
             <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
-              {formData.name || tx('Unavngivet Bruger', 'Unnamed User')}
+              {topbarTitle}
             </h2>
-          </div>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -340,11 +369,11 @@ export default function UserProfileModal({
           onSubmit={handleSave}
           className={`flex-1 overflow-y-auto custom-scrollbar ${MODAL_SPACING.body} ${MODAL_SPACING.stack}`}
         >
-          {/* ADRESSEKORT HEADER (Sort / Hvid / Orange visitkort-overblik) */}
+          {/* PROFIL HEADER (Navn + rolle vises kun her) */}
           <div
             className={`bg-neutral-950 text-white rounded-lg border border-neutral-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${MODAL_SPACING.card}`}
           >
-            <div className="flex items-center gap-3.5">
+            <div className="flex items-center gap-3.5 min-w-0">
               {/* Avatar + Billedupload */}
               <div className="relative shrink-0">
                 <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-lg bg-neutral-900 border border-neutral-700 overflow-hidden flex items-center justify-center">
@@ -378,9 +407,11 @@ export default function UserProfileModal({
                   <span className="text-xs sm:text-sm font-black uppercase tracking-wider text-white truncate">
                     {formData.name || tx('Ny bruger', 'New user')}
                   </span>
-                  <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500 text-white">
-                    {displayRole}
-                  </span>
+                  {displayRole && (
+                    <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500 text-white">
+                      {displayRole}
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-1.5 space-y-0.5 text-[11px] text-neutral-300">
@@ -470,25 +501,31 @@ export default function UserProfileModal({
             </div>
           )}
 
-          {/* LÅST ADGANGS-OVERSIGT + SUPPORT-KNAP TIL NULSTILLING AF KODE */}
+          {/* TILKNYTNING / ABONNEMENT + SUPPORT-KNAP TIL NULSTILLING AF KODE */}
           <div
             className={`bg-neutral-50 rounded-lg border border-neutral-200 flex flex-wrap items-center justify-between gap-2 ${MODAL_SPACING.card}`}
           >
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-500">
-                <Shield className="w-3 h-3 text-orange-500" />
-                {tx('Rolle:', 'Role:')}
-              </span>
-              <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-neutral-900 text-white">
-                {displayRole}
-              </span>
-              <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-white text-neutral-900 border border-neutral-900">
-                {targetUser.subscriptionLevel}
-              </span>
-              {(clubName || targetUser.clubName) && (
-                <span className="text-[10px] font-bold text-neutral-600">
-                  · {clubName || targetUser.clubName}
+              {isDtlEmployee ? (
+                <span className="inline-flex items-center gap-1.5 text-[9px] font-black uppercase tracking-wider text-neutral-700">
+                  <Shield className="w-3 h-3 text-orange-500" />
+                  {tx('Down The Line · Intern adgang', 'Down The Line · Internal Access')}
                 </span>
+              ) : (
+                <>
+                  <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                    <Shield className="w-3 h-3 text-orange-500" />
+                    {tx('Abonnement:', 'Subscription:')}
+                  </span>
+                  <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-white text-neutral-900 border border-neutral-900">
+                    {targetUser.subscriptionLevel}
+                  </span>
+                  {resolvedClubName && (
+                    <span className="text-[10px] font-bold text-neutral-600">
+                      · {resolvedClubName}
+                    </span>
+                  )}
+                </>
               )}
             </div>
 

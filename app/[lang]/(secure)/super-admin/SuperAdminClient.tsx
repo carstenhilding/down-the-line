@@ -26,14 +26,17 @@ import {
 } from '@/lib/server/data';
 import { useUser } from '@/components/UserContext';
 import UserProfileModal from '@/components/UserProfileModal';
+import UserProfileView from '@/components/profile/UserProfileView';
 import { db } from '@/firebase/config';
 import {
   collection,
   getDocs,
   doc,
+  addDoc,
   updateDoc,
   deleteDoc,
   writeBatch,
+  serverTimestamp,
 } from 'firebase/firestore';
 
 import {
@@ -66,6 +69,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   // Navigation & Toolbar
   const [activeTab, setActiveTab] = useState<ActiveTab>('dtl_staff');
   const [selectedClubId, setSelectedClubId] = useState<string | null>(null);
+  const [selectedProfilePageUserId, setSelectedProfilePageUserId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -78,11 +82,12 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   const [teams, setTeams] = useState<DTLTeam[]>([]);
   const [systemUsers, setSystemUsers] = useState<DTLUser[]>([]);
 
-  // Modaler & Status
+  // Modaler (kun til DTL-ansatte) & Status
   const [editingStaff, setEditingStaff] = useState<any | null>(null);
-  const [selectedProfileUser, setSelectedProfileUser] = useState<DTLUser | null>(null);
+  const [selectedStaffModalUser, setSelectedStaffModalUser] = useState<DTLUser | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState>(null);
   const [isSavingPermissions, setIsSavingPermissions] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [message, setMessage] = useState<FeedbackMessage | null>(null);
 
   const fetchAllData = useCallback(async () => {
@@ -167,6 +172,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
   const canCreateOnTab =
     !selectedClubId &&
+    !selectedProfilePageUserId &&
     !isGlobalSearchActive &&
     ((activeTab === 'dtl_staff' && effectivePermissions.canManageDTLStaff) ||
       (activeTab === 'clubs' && effectivePermissions.canManageClubs) ||
@@ -177,6 +183,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === activeTab)) {
       setActiveTab(visibleTabs[0].id);
       setSelectedClubId(null);
+      setSelectedProfilePageUserId(null);
       setIsCreatePanelOpen(false);
     }
   }, [visibleTabs, activeTab]);
@@ -198,8 +205,24 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     if (!canAccessSuperAdminTab(tab, effectivePermissions)) return;
     setActiveTab(tab);
     setSelectedClubId(null);
+    setSelectedProfilePageUserId(null);
     setIsCreatePanelOpen(false);
     setSearchQuery('');
+  };
+
+  // DTL-ansatte åbner popup; klubbrugere & individuelle brugere åbner fuld brugerside
+  const handleOpenUserProfile = (target: DTLUser) => {
+    const isDtlStaff =
+      target.isDTLStaff === true ||
+      target.isOwner === true ||
+      dtlStaffRoles.includes(target.role);
+
+    if (isDtlStaff) {
+      setSelectedStaffModalUser(target);
+      return;
+    }
+
+    setSelectedProfilePageUserId(target.id);
   };
 
   const handleSaveStaffEdit = async () => {
@@ -211,8 +234,12 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       const staffRef = doc(db, 'users', editingStaff.id);
       await updateDoc(staffRef, {
         role: editingStaff.role,
+        isOwner: editingStaff.role === UserRole.DTLOwner,
         title: editingStaff.title || '',
-        customPermissions: editingStaff.customPermissions,
+        customPermissions:
+          editingStaff.role === UserRole.DTLOwner
+            ? FULL_OWNER_PERMISSIONS
+            : editingStaff.customPermissions,
       });
       setMessage({
         type: 'success',
@@ -235,7 +262,37 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     }
   };
 
-  const canMutateTarget = (type: 'club' | 'team' | 'user', id: string) => {
+  const isProtectedClubUser = (u: DTLUser) =>
+    u.id === 'owner-carsten-hilding' ||
+    u.role === UserRole.DTLOwner ||
+    !!u.isOwner ||
+    !!u.isDTLStaff ||
+    dtlStaffRoles.includes(u.role);
+
+  const handleOpenDeleteConfirm = (target: NonNullable<DeleteConfirmState>) => {
+    if (target.mode === 'permanent' && target.type === 'club') {
+      const clubTeamsCount = teams.filter((t) => t.clubId === target.id).length;
+      const clubUsersCount = systemUsers.filter(
+        (u) => u.clubId === target.id && !isProtectedClubUser(u)
+      ).length;
+      setDeleteConfirm({
+        ...target,
+        clubTeamsCount,
+        clubUsersCount,
+      });
+      return;
+    }
+    setDeleteConfirm(target);
+  };
+
+  const canMutateTarget = (
+    type: 'club' | 'team' | 'user',
+    id: string,
+    mode: 'soft' | 'permanent' = 'soft'
+  ) => {
+    if (mode === 'permanent' && !effectivePermissions.canDeleteDataPermanently) {
+      return false;
+    }
     if (type === 'club') return effectivePermissions.canManageClubs;
     if (type === 'team') return effectivePermissions.canManageUsers;
     const target = systemUsers.find((u) => u.id === id);
@@ -247,22 +304,30 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   };
 
   const executeSoftDelete = async () => {
-    if (!deleteConfirm) return;
-    if (!canMutateTarget(deleteConfirm.type, deleteConfirm.id)) {
+    if (!deleteConfirm || isDeleting) return;
+    const mode = deleteConfirm.mode || 'soft';
+    const isPermanent = mode === 'permanent';
+
+    if (!canMutateTarget(deleteConfirm.type, deleteConfirm.id, mode)) {
       setMessage({
         type: 'error',
-        text: tx(
-          lang,
-          'Du har ikke rettighed til at udføre denne handling.',
-          'You do not have permission to perform this action.'
-        ),
+        text: isPermanent
+          ? tx(
+              lang,
+              'Du har ikke rettighed til at slette data permanent.',
+              'You do not have permission to permanently delete data.'
+            )
+          : tx(
+              lang,
+              'Du har ikke rettighed til at udføre denne handling.',
+              'You do not have permission to perform this action.'
+            ),
       });
       setDeleteConfirm(null);
       return;
     }
 
     const collectionMap = { club: 'clubs', team: 'teams', user: 'users' } as const;
-    const isPermanent = deleteConfirm.mode === 'permanent';
 
     if (isPermanent && deleteConfirm.type === 'user') {
       const targetUser = systemUsers.find((u) => u.id === deleteConfirm.id);
@@ -285,8 +350,8 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       }
     }
 
+    setIsDeleting(true);
     try {
-      // Permanent sletning af inaktiv klub (sletter klub + tilknyttede hold + klub-brugere)
       if (isPermanent && deleteConfirm.type === 'club') {
         const targetClub = clubs.find((c) => c.id === deleteConfirm.id);
         if (targetClub && targetClub.isActive !== false) {
@@ -303,16 +368,9 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
         }
 
         const clubTeamsToDelete = teams.filter((t) => t.clubId === deleteConfirm.id);
-        const clubUsersToDelete = systemUsers.filter((u) => {
-          if (u.clubId !== deleteConfirm.id) return false;
-          const isProtected =
-            u.id === 'owner-carsten-hilding' ||
-            u.role === UserRole.DTLOwner ||
-            u.isOwner ||
-            u.isDTLStaff ||
-            dtlStaffRoles.includes(u.role);
-          return !isProtected;
-        });
+        const clubUsersToDelete = systemUsers.filter(
+          (u) => u.clubId === deleteConfirm.id && !isProtectedClubUser(u)
+        );
 
         const refsToDelete = [
           doc(db, 'clubs', deleteConfirm.id),
@@ -327,14 +385,30 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           await batch.commit();
         }
 
+        try {
+          await addDoc(collection(db, 'deletionLogs'), {
+            entityType: 'club',
+            entityId: deleteConfirm.id,
+            entityName: deleteConfirm.name,
+            teamsDeleted: clubTeamsToDelete.length,
+            usersDeleted: clubUsersToDelete.length,
+            deletedByUserId: user?.id || null,
+            deletedByName: user?.name || '',
+            deletedByRole: user?.role || null,
+            deletedAt: serverTimestamp(),
+          });
+        } catch (logError) {
+          console.warn('Klub slettet, men deletionLogs kunne ikke gemmes:', logError);
+        }
+
         if (selectedClubId === deleteConfirm.id) {
           setSelectedClubId(null);
         }
         if (
-          selectedProfileUser &&
-          clubUsersToDelete.some((u) => u.id === selectedProfileUser.id)
+          selectedProfilePageUserId &&
+          clubUsersToDelete.some((u) => u.id === selectedProfilePageUserId)
         ) {
-          setSelectedProfileUser(null);
+          setSelectedProfilePageUserId(null);
         }
 
         setMessage({
@@ -355,8 +429,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
       if (isPermanent) {
         await deleteDoc(docRef);
-        if (selectedProfileUser?.id === deleteConfirm.id) {
-          setSelectedProfileUser(null);
+        if (selectedStaffModalUser?.id === deleteConfirm.id) {
+          setSelectedStaffModalUser(null);
+        }
+        if (selectedProfilePageUserId === deleteConfirm.id) {
+          setSelectedProfilePageUserId(null);
         }
         setMessage({
           type: 'success',
@@ -367,7 +444,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           ),
         });
       } else {
-        await updateDoc(docRef, { isActive: false });
+        await updateDoc(docRef, {
+          isActive: false,
+          deactivatedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
         setMessage({
           type: 'success',
           text: tx(lang, 'Elementet blev flyttet til inaktiv.', 'Item was moved to inactive.'),
@@ -384,11 +465,13 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           ? tx(lang, 'Kunne ikke slette elementet permanent.', 'Could not permanently delete item.')
           : tx(lang, 'Kunne ikke deaktivere elementet.', 'Could not deactivate item.'),
       });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
   const handleRestore = async (type: 'club' | 'team' | 'user', id: string) => {
-    if (!canMutateTarget(type, id)) {
+    if (!canMutateTarget(type, id, 'soft')) {
       setMessage({
         type: 'error',
         text: tx(
@@ -404,7 +487,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
     try {
       const docRef = doc(db, collectionMap[type], id);
-      await updateDoc(docRef, { isActive: true });
+      await updateDoc(docRef, {
+        isActive: true,
+        deactivatedAt: null,
+        updatedAt: serverTimestamp(),
+      });
       setMessage({
         type: 'success',
         text: tx(lang, 'Elementet blev gendannet.', 'Item was restored.'),
@@ -438,15 +525,24 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   }, [clubs]);
 
   const ownerRecord = useMemo(() => {
+    if (!user) return user;
+    const cleanEmail = (user.email || '').trim().toLowerCase();
     return (
-      systemUsers.find(
-        (u) =>
-          u.id === 'owner-carsten-hilding' ||
-          u.email === 'carstenhilding@gmail.com' ||
-          u.role === UserRole.DTLOwner
-      ) || user
+      systemUsers.find((u) => u.id === user.id) ||
+      (cleanEmail
+        ? systemUsers.find((u) => (u.email || '').trim().toLowerCase() === cleanEmail)
+        : undefined) ||
+      user
     );
   }, [systemUsers, user]);
+
+  const activeProfilePageUser = useMemo(
+    () =>
+      selectedProfilePageUserId
+        ? systemUsers.find((u) => u.id === selectedProfilePageUserId) || null
+        : null,
+    [systemUsers, selectedProfilePageUserId]
+  );
 
   const globalSearchResults = useMemo<GlobalSearchResult[]>(() => {
     if (!q) return [];
@@ -549,13 +645,24 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     effectivePermissions.canManageDTLStaff,
   ]);
 
-  const dtlStaffMembers = useMemo(
-    () =>
-      systemUsers.filter(
+  const dtlStaffMembers = useMemo(() => {
+    const currentEmail = (user?.email || '').trim().toLowerCase();
+    return systemUsers
+      .filter(
         (u: any) => (u.isDTLStaff || dtlStaffRoles.includes(u.role)) && matchesStatus(u.isActive)
-      ),
-    [systemUsers, matchesStatus]
-  );
+      )
+      .map((u: DTLUser) => {
+        const isCurrent =
+          !!user &&
+          (u.id === user.id ||
+            (currentEmail !== '' && (u.email || '').trim().toLowerCase() === currentEmail));
+
+        if (isCurrent && user?.lastLoginAt) {
+          return { ...u, lastLoginAt: user.lastLoginAt };
+        }
+        return u;
+      });
+  }, [systemUsers, matchesStatus, user]);
 
   const filteredClubs = useMemo(
     () => clubs.filter((c: any) => matchesStatus(c.isActive)),
@@ -576,16 +683,28 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       if (!canAccessClubsTab) return;
       setActiveTab('clubs');
       setSelectedClubId(item.clubId);
+      setSelectedProfilePageUserId(null);
       setSearchQuery('');
       return;
     }
+    if (item.entityType === 'dtl_staff' && item.raw) {
+      setSelectedStaffModalUser(item.raw as DTLUser);
+      return;
+    }
     if (
-      (item.entityType === 'dtl_staff' ||
-        item.entityType === 'club_user' ||
-        item.entityType === 'standalone_user') &&
+      (item.entityType === 'club_user' || item.entityType === 'standalone_user') &&
       item.raw
     ) {
-      setSelectedProfileUser(item.raw as DTLUser);
+      const target = item.raw as DTLUser;
+      if (target.clubId) {
+        setActiveTab('clubs');
+        setSelectedClubId(target.clubId);
+      } else {
+        setActiveTab('users');
+        setSelectedClubId(null);
+      }
+      setSelectedProfilePageUserId(target.id);
+      setSearchQuery('');
     }
   };
 
@@ -622,7 +741,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     );
   }
 
-  // --- DTL-ROLLE UDEN SUPER ADMIN-FANER (f.eks. Fodboldredaktør / DTLContent) ---
+  // --- DTL-ROLLE UDEN SUPER ADMIN-FANER ---
   if (visibleTabs.length === 0) {
     return (
       <div
@@ -665,9 +784,16 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       ? tx(lang, 'Ny Klub', 'New Club')
       : tx(lang, 'Ny Bruger', 'New User');
 
-  const isSelectedProfileDtlStaff =
-    !!selectedProfileUser &&
-    (selectedProfileUser.isDTLStaff || dtlStaffRoles.includes(selectedProfileUser.role));
+  const profilePageBackLabel =
+    selectedClub
+      ? tx(lang, `Tilbage til ${selectedClub.name}`, `Back to ${selectedClub.name}`)
+      : activeProfilePageUser?.clubId && clubNameMap[activeProfilePageUser.clubId]
+      ? tx(
+          lang,
+          `Tilbage til ${clubNameMap[activeProfilePageUser.clubId]}`,
+          `Back to ${clubNameMap[activeProfilePageUser.clubId]}`
+        )
+      : tx(lang, 'Tilbage til Individuelle', 'Back to Individuals');
 
   return (
     <div className="h-full flex flex-col bg-[#F8FAFC] text-neutral-900 relative font-sans">
@@ -681,7 +807,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
             {visibleTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive =
-                activeTab === tab.id && !selectedClubId && !isGlobalSearchActive;
+                activeTab === tab.id &&
+                !selectedClubId &&
+                !selectedProfilePageUserId &&
+                !isGlobalSearchActive;
               return (
                 <button
                   key={tab.id}
@@ -889,36 +1018,30 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
             </div>
           )}
 
-          {/* MODALER */}
+          {/* POPUP KUN TIL DTL-ANSATTE */}
           <UserProfileModal
-            isOpen={!!selectedProfileUser}
-            onClose={() => setSelectedProfileUser(null)}
-            targetUser={selectedProfileUser}
+            isOpen={!!selectedStaffModalUser}
+            onClose={() => setSelectedStaffModalUser(null)}
+            targetUser={selectedStaffModalUser}
             lang={lang}
             mode="admin"
-            clubName={
-              selectedProfileUser?.clubId
-                ? clubNameMap[selectedProfileUser.clubId] || selectedProfileUser.clubName
-                : selectedProfileUser?.clubName
-            }
+            clubName="Down The Line"
             roleDisplayLabel={
-              selectedProfileUser ? getRoleLabel(selectedProfileUser.role, lang) : undefined
+              selectedStaffModalUser ? getRoleLabel(selectedStaffModalUser.role, lang) : undefined
             }
             onSaved={(updatedFields) => {
-              if (selectedProfileUser) {
-                setSelectedProfileUser({ ...selectedProfileUser, ...updatedFields });
-                if (user && user.id === selectedProfileUser.id) {
+              if (selectedStaffModalUser) {
+                setSelectedStaffModalUser({ ...selectedStaffModalUser, ...updatedFields });
+                if (user && user.id === selectedStaffModalUser.id) {
                   setUser({ ...user, ...updatedFields });
                 }
               }
               fetchAllData();
             }}
             onOpenPermissions={
-              isSelectedProfileDtlStaff &&
-              selectedProfileUser &&
-              effectivePermissions.canManageDTLStaff
+              selectedStaffModalUser && effectivePermissions.canManageDTLStaff
                 ? () => {
-                    const target = selectedProfileUser;
+                    const target = selectedStaffModalUser;
                     const isOwnerRow =
                       target.email === 'carstenhilding@gmail.com' ||
                       target.role === UserRole.DTLOwner ||
@@ -926,7 +1049,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                     const perms = isOwnerRow
                       ? FULL_OWNER_PERMISSIONS
                       : target.customPermissions || {};
-                    setSelectedProfileUser(null);
+                    setSelectedStaffModalUser(null);
                     setEditingStaff({ ...target, customPermissions: perms });
                   }
                 : undefined
@@ -936,7 +1059,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           <DeleteConfirmModal
             deleteConfirm={deleteConfirm}
             lang={lang}
-            onCancel={() => setDeleteConfirm(null)}
+            isLoading={isDeleting}
+            onCancel={() => {
+              if (!isDeleting) setDeleteConfirm(null);
+            }}
             onConfirm={executeSoftDelete}
           />
 
@@ -961,8 +1087,38 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                 if (!canAccessClubsTab) return;
                 setActiveTab('clubs');
                 setSelectedClubId(clubId);
+                setSelectedProfilePageUserId(null);
                 setSearchQuery('');
               }}
+            />
+          ) : activeProfilePageUser ? (
+            <UserProfileView
+              targetUser={activeProfilePageUser}
+              lang={lang}
+              viewerMode="super_admin"
+              backLabel={profilePageBackLabel}
+              clubName={
+                activeProfilePageUser.clubId
+                  ? clubNameMap[activeProfilePageUser.clubId] || activeProfilePageUser.clubName
+                  : undefined
+              }
+              availableTeams={
+                activeProfilePageUser.clubId
+                  ? teams.filter((t) => t.clubId === activeProfilePageUser.clubId)
+                  : []
+              }
+              canEdit={effectivePermissions.canManageUsers}
+              canManageSubscription={
+                effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
+              }
+              canDeletePermanently={effectivePermissions.canDeleteDataPermanently}
+              onBack={() => setSelectedProfilePageUserId(null)}
+              onSaved={() => {
+                fetchAllData();
+              }}
+              onDeleteConfirm={handleOpenDeleteConfirm}
+              onRestoreUser={(id) => handleRestore('user', id)}
+              onFeedback={setMessage}
             />
           ) : selectedClubId && selectedClub && canAccessClubsTab ? (
             <ClubDetailView
@@ -975,9 +1131,12 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
               canManageSubscription={
                 effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
               }
-              onBack={() => setSelectedClubId(null)}
-              onSelectProfileUser={setSelectedProfileUser}
-              onDeleteConfirm={setDeleteConfirm}
+              onBack={() => {
+                setSelectedClubId(null);
+                setSelectedProfilePageUserId(null);
+              }}
+              onSelectProfileUser={handleOpenUserProfile}
+              onDeleteConfirm={handleOpenDeleteConfirm}
               onRestoreItem={(type, id) => handleRestore(type, id)}
               onFeedback={setMessage}
               onRefreshData={fetchAllData}
@@ -992,9 +1151,9 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                     dtlStaffMembers={dtlStaffMembers}
                     isCreatePanelOpen={isCreatePanelOpen}
                     onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                    onSelectProfileUser={setSelectedProfileUser}
+                    onSelectProfileUser={handleOpenUserProfile}
                     onEditStaffPermissions={setEditingStaff}
-                    onDeleteConfirm={setDeleteConfirm}
+                    onDeleteConfirm={handleOpenDeleteConfirm}
                     onRestoreUser={(id) => handleRestore('user', id)}
                     onFeedback={setMessage}
                     onRefreshData={fetchAllData}
@@ -1006,11 +1165,14 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                   <ClubsTab
                     lang={lang}
                     clubs={filteredClubs}
+                    teams={teams}
+                    systemUsers={systemUsers}
                     isCreatePanelOpen={isCreatePanelOpen}
                     canManageClubs={effectivePermissions.canManageClubs}
+                    canDeletePermanently={effectivePermissions.canDeleteDataPermanently}
                     onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
                     onSelectClub={setSelectedClubId}
-                    onDeleteConfirm={setDeleteConfirm}
+                    onDeleteConfirm={handleOpenDeleteConfirm}
                     onRestoreClub={(id) => handleRestore('club', id)}
                     onFeedback={setMessage}
                     onRefreshData={fetchAllData}
@@ -1028,8 +1190,8 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                       effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
                     }
                     onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                    onSelectProfileUser={setSelectedProfileUser}
-                    onDeleteConfirm={setDeleteConfirm}
+                    onSelectProfileUser={handleOpenUserProfile}
+                    onDeleteConfirm={handleOpenDeleteConfirm}
                     onRestoreUser={(id) => handleRestore('user', id)}
                     onFeedback={setMessage}
                     onRefreshData={fetchAllData}

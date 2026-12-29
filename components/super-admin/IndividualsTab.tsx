@@ -725,7 +725,7 @@ export default function IndividualsTab({
           <span className="text-[10px] font-medium text-neutral-500">
             {tx(
               lang,
-              'Klik på en bruger for at åbne adressekort',
+              'Klik på en bruger for at åbne profilsiden',
               'Click a user to open profile card'
             )}
           </span>
@@ -875,7 +875,7 @@ export default function IndividualsTab({
                           onClick={() => onSelectProfileUser(u)}
                           className="px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-900 hover:border-orange-500 hover:text-orange-600 transition-colors cursor-pointer"
                         >
-                          {tx(lang, 'Kort', 'Card')}
+                          {tx(lang, 'Profil', 'Profile')}
                         </button>
                         {canManageUsers && (
                           <>

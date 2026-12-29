@@ -67,6 +67,7 @@ export interface DTLStaffPermissions {
   canManageAPIGateway: boolean;    // Styre 3. parts integrationer (Veo, Catapult, Wyscout)
   canImpersonateUsers: boolean;    // "Log ind som" (Support med Zero-Trust sløring)
   canManageDTLStaff: boolean;      // Oprette og styre andre DTL-ansatte (Kun Ejer/CEO/Admin)
+  canDeleteDataPermanently: boolean; // Slette inaktive klubber, hold og brugere permanent
 }
 
 export interface DTLClubContact {
@@ -86,6 +87,7 @@ export interface DTLClub {
   logoUrl?: string;
   subscriptionLevel: SubscriptionLevel;
   isActive: boolean;
+  deactivatedAt?: any;
   createdAt: number;
   contacts?: DTLClubContact[];
   
@@ -122,8 +124,26 @@ export interface DTLUser {
   clubName?: string;
   clubFunction?: string;
   teamId?: string;
-  teamName?: string; 
+  teamName?: string;
+  teamIds?: string[];
+  teamNames?: string[];
+
+  // Fodboldprofil (Spiller & Træner/Stab - deles mellem Super Admin, Klub og Bruger)
+  position?: string;
+  secondaryPosition?: string;
+  preferredFoot?: 'Right' | 'Left' | 'Both';
+  shirtNumber?: string;
+  heightCm?: number;
+  weightKg?: number;
+  coachingLicense?: string;
+  specialties?: string;
+  availabilityStatus?: 'ready' | 'limited' | 'injured' | 'ill';
+  matchesPlayed?: number;
+  minutesPlayed?: number; 
+
   isActive?: boolean;
+  deactivatedAt?: any;
+  lastLoginAt?: any;
   isDTLStaff?: boolean; 
   isOwner?: boolean; // Beskyttelses-flag: Ejer kan aldrig slettes
 
@@ -159,6 +179,7 @@ export interface DTLTeam {
   level: string;
   sortOrder?: number;
   isActive: boolean;
+  deactivatedAt?: any;
   createdAt: number;
 }
 
@@ -172,6 +193,7 @@ export const FULL_OWNER_PERMISSIONS: DTLStaffPermissions = {
   canManageAPIGateway: true,
   canImpersonateUsers: true,
   canManageDTLStaff: true,
+  canDeleteDataPermanently: true,
 };
 
 export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
@@ -201,6 +223,17 @@ export async function fetchUserAccessLevel(userId?: string): Promise<DTLUser> {
         clubName: data.clubName,
         teamId: data.teamId,
         teamName: data.teamName,
+        teamIds: Array.isArray(data.teamIds) ? data.teamIds : (data.teamId ? [data.teamId] : []),
+        teamNames: Array.isArray(data.teamNames) ? data.teamNames : (data.teamName ? [data.teamName] : []),
+        position: data.position || '',
+        secondaryPosition: data.secondaryPosition || '',
+        preferredFoot: data.preferredFoot,
+        shirtNumber: data.shirtNumber || '',
+        heightCm: typeof data.heightCm === 'number' ? data.heightCm : undefined,
+        weightKg: typeof data.weightKg === 'number' ? data.weightKg : undefined,
+        coachingLicense: data.coachingLicense || '',
+        specialties: data.specialties || '',
+        availabilityStatus: data.availabilityStatus,
         isActive: data.isActive !== false,
         isDTLStaff: isOwnerAccount ? true : (data.isDTLStaff === true), 
         isOwner: isOwnerAccount,

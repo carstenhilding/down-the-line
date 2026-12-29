@@ -1,7 +1,7 @@
 // components/super-admin/ClubsTab.tsx
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Shield,
   Info,
@@ -14,12 +14,18 @@ import {
   Sparkles,
   Check,
   Trash2,
+  Clock,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import {
   UserRole,
   SubscriptionLevel,
   DTLClub,
   DTLClubContact,
+  DTLTeam,
+  DTLUser,
 } from '@/lib/server/data';
 import { db } from '@/firebase/config';
 import {
@@ -49,8 +55,11 @@ import {
 interface ClubsTabProps {
   lang: string;
   clubs: DTLClub[];
+  teams?: DTLTeam[];
+  systemUsers?: DTLUser[];
   isCreatePanelOpen: boolean;
   canManageClubs: boolean;
+  canDeletePermanently?: boolean;
   onCloseCreatePanel: () => void;
   onSelectClub: (clubId: string) => void;
   onDeleteConfirm: (target: NonNullable<DeleteConfirmState>) => void;
@@ -59,6 +68,32 @@ interface ClubsTabProps {
   onRefreshData: () => Promise<void>;
 }
 
+type ClubSortKey =
+  | 'name'
+  | 'members'
+  | 'onboarding'
+  | 'lastActive'
+  | 'subscription'
+  | 'status';
+
+type TierFilterGroup = 'all' | 'grassroots' | 'pro' | 'federation';
+
+const GRASSROOTS_TIERS: SubscriptionLevel[] = [
+  'Starter',
+  'Advance',
+  'Expert',
+  'Essential',
+  'Growth',
+  'Complete',
+];
+const PRO_TIERS: SubscriptionLevel[] = ['Performance', 'Elite', 'Enterprise'];
+const FEDERATION_TIERS: SubscriptionLevel[] = ['Federation'];
+
+const PLAYER_ROLES: UserRole[] = [UserRole.Player, UserRole.ExternalPlayer];
+const CLUB_ADMIN_ROLES: UserRole[] = [UserRole.ClubOwner, UserRole.ClubAdmin];
+const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
 const EMPTY_PRIMARY_CONTACT = {
   name: '',
   role: '',
@@ -66,11 +101,101 @@ const EMPTY_PRIMARY_CONTACT = {
   phone: '',
 };
 
+const parseTimestampMs = (value: any): number | null => {
+  if (!value) return null;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  if (typeof value?.toDate === 'function') {
+    return value.toDate().getTime();
+  }
+  if (typeof value?.seconds === 'number') {
+    return value.seconds * 1000;
+  }
+  return null;
+};
+
+const formatLastActive = (ms: number | null, lang: string): string | null => {
+  if (!ms) return null;
+
+  const date = new Date(ms);
+  const now = new Date();
+  const diffMin = Math.floor((now.getTime() - ms) / 60000);
+
+  if (diffMin < 2) {
+    return tx(lang, 'Lige nu', 'Just now');
+  }
+  if (diffMin < 60) {
+    return tx(lang, `For ${diffMin} min. siden`, `${diffMin}m ago`);
+  }
+
+  const isSameDay =
+    date.getDate() === now.getDate() &&
+    date.getMonth() === now.getMonth() &&
+    date.getFullYear() === now.getFullYear();
+
+  const locale = lang === 'en' ? 'en-GB' : 'da-DK';
+  const timeStr = date.toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (isSameDay) {
+    return tx(lang, `I dag kl. ${timeStr}`, `Today at ${timeStr}`);
+  }
+
+  const dateStr = date.toLocaleDateString(locale, {
+    day: 'numeric',
+    month: 'short',
+    year: date.getFullYear() !== now.getFullYear() ? 'numeric' : undefined,
+  });
+
+  return `${dateStr} · ${timeStr}`;
+};
+
+const getInactiveDurationInfo = (
+  value: any,
+  lang: string
+): { label: string; isStale: boolean } | null => {
+  const ms = parseTimestampMs(value);
+  if (!ms) return null;
+
+  const days = Math.max(0, Math.floor((Date.now() - ms) / ONE_DAY_MS));
+  if (days === 0) {
+    return {
+      label: tx(lang, 'Deaktiveret i dag', 'Deactivated today'),
+      isStale: false,
+    };
+  }
+  return {
+    label:
+      days === 1
+        ? tx(lang, 'Inaktiv i 1 dag', 'Inactive 1 day')
+        : tx(lang, `Inaktiv i ${days} dage`, `Inactive ${days} days`),
+    isStale: days >= 30,
+  };
+};
+
+interface ClubMetrics {
+  activeTeamCount: number;
+  playerCount: number;
+  staffCount: number;
+  totalMembers: number;
+  latestLoginMs: number | null;
+  onboardingScore: number;
+  onboardingTooltip: string;
+}
+
 export default function ClubsTab({
   lang,
   clubs,
+  teams = [],
+  systemUsers = [],
   isCreatePanelOpen,
   canManageClubs,
+  canDeletePermanently = false,
   onCloseCreatePanel,
   onSelectClub,
   onDeleteConfirm,
@@ -83,6 +208,9 @@ export default function ClubsTab({
   const [newClub, setNewClub] = useState(EMPTY_CLUB_FORM);
   const [primaryContact, setPrimaryContact] = useState(EMPTY_PRIMARY_CONTACT);
   const [createAsClubAdmin, setCreateAsClubAdmin] = useState(true);
+  const [contactAdminRole, setContactAdminRole] = useState<
+    UserRole.ClubOwner | UserRole.ClubAdmin
+  >(UserRole.ClubAdmin);
   const [adminAuthMode, setAdminAuthMode] = useState<'invite' | 'manual'>('invite');
   const [adminPassword, setAdminPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
@@ -90,7 +218,189 @@ export default function ClubsTab({
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Sortering & Abonnements-filter
+  const [sortKey, setSortKey] = useState<ClubSortKey>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [tierFilter, setTierFilter] = useState<TierFilterGroup>('all');
+
   const passwordCheck = validateStrongPassword(adminPassword);
+
+  const federationNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    federationsList.forEach((f) => map.set(f.id, f.name));
+    return map;
+  }, []);
+
+  // Beregn omfang, seneste aktivitet og 5-punkts onboarding-status pr. klub uden ekstra Firestore-kald
+  const clubMetricsMap = useMemo(() => {
+    const teamsByClub = new Map<string, DTLTeam[]>();
+    teams.forEach((t) => {
+      if (!t.clubId) return;
+      const list = teamsByClub.get(t.clubId) || [];
+      list.push(t);
+      teamsByClub.set(t.clubId, list);
+    });
+
+    const usersByClub = new Map<string, DTLUser[]>();
+    systemUsers.forEach((u) => {
+      if (!u.clubId) return;
+      const list = usersByClub.get(u.clubId) || [];
+      list.push(u);
+      usersByClub.set(u.clubId, list);
+    });
+
+    const nowMs = Date.now();
+    const map = new Map<string, ClubMetrics>();
+
+    clubs.forEach((club) => {
+      const clubTeams = teamsByClub.get(club.id) || [];
+      const activeTeamCount = clubTeams.filter((t) => t.isActive !== false).length;
+
+      const clubUsers = usersByClub.get(club.id) || [];
+      let playerCount = 0;
+      let staffCount = 0;
+      let latestLoginMs: number | null = null;
+      let hasAdminLoggedIn = false;
+
+      clubUsers.forEach((u) => {
+        if (u.isActive !== false) {
+          if (PLAYER_ROLES.includes(u.role)) playerCount += 1;
+          else staffCount += 1;
+        }
+
+        const loginMs = parseTimestampMs(u.lastLoginAt);
+        if (loginMs) {
+          if (latestLoginMs === null || loginMs > latestLoginMs) {
+            latestLoginMs = loginMs;
+          }
+          if (CLUB_ADMIN_ROLES.includes(u.role)) {
+            hasAdminLoggedIn = true;
+          }
+        }
+      });
+
+      const hasLogo = Boolean(club.logoUrl);
+      const hasContact = Array.isArray(club.contacts) && club.contacts.length > 0;
+      const hasTeams = activeTeamCount > 0;
+      const isRecentlyActive =
+        latestLoginMs !== null && nowMs - latestLoginMs <= FOURTEEN_DAYS_MS;
+
+      const checks = [
+        { ok: hasLogo, label: tx(lang, 'Klublogo uploadet', 'Club logo uploaded') },
+        { ok: hasContact, label: tx(lang, 'Primær kontakt registreret', 'Primary contact added') },
+        {
+          ok: hasAdminLoggedIn,
+          label: tx(lang, 'Klub-admin har logget ind', 'Club admin has logged in'),
+        },
+        { ok: hasTeams, label: tx(lang, 'Holdstruktur oprettet', 'Team structure created') },
+        {
+          ok: isRecentlyActive,
+          label: tx(lang, 'Aktiv inden for 14 dage', 'Active within 14 days'),
+        },
+      ];
+
+      const onboardingScore = checks.filter((c) => c.ok).length;
+      const onboardingTooltip = checks
+        .map((c) => `${c.ok ? '✓' : '○'} ${c.label}`)
+        .join('\n');
+
+      map.set(club.id, {
+        activeTeamCount,
+        playerCount,
+        staffCount,
+        totalMembers: playerCount + staffCount,
+        latestLoginMs,
+        onboardingScore,
+        onboardingTooltip,
+      });
+    });
+
+    return map;
+  }, [clubs, teams, systemUsers, lang]);
+
+  const tierGroupCounts = useMemo(() => {
+    let grassroots = 0;
+    let pro = 0;
+    let federation = 0;
+
+    clubs.forEach((c) => {
+      if (FEDERATION_TIERS.includes(c.subscriptionLevel)) federation += 1;
+      else if (PRO_TIERS.includes(c.subscriptionLevel)) pro += 1;
+      else grassroots += 1;
+    });
+
+    return {
+      all: clubs.length,
+      grassroots,
+      pro,
+      federation,
+    };
+  }, [clubs]);
+
+  const handleSort = (key: ClubSortKey) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortKey(key);
+      setSortDir(
+        key === 'members' || key === 'onboarding' || key === 'lastActive' ? 'desc' : 'asc'
+      );
+    }
+  };
+
+  const displayedClubs = useMemo(() => {
+    const filtered = clubs.filter((c) => {
+      if (tierFilter === 'grassroots') return GRASSROOTS_TIERS.includes(c.subscriptionLevel);
+      if (tierFilter === 'pro') return PRO_TIERS.includes(c.subscriptionLevel);
+      if (tierFilter === 'federation') return FEDERATION_TIERS.includes(c.subscriptionLevel);
+      return true;
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+
+    return [...filtered].sort((a, b) => {
+      const mA = clubMetricsMap.get(a.id);
+      const mB = clubMetricsMap.get(b.id);
+
+      if (sortKey === 'name') {
+        return (a.name || '').localeCompare(b.name || '', lang) * dir;
+      }
+      if (sortKey === 'members') {
+        const diff = (mA?.totalMembers || 0) - (mB?.totalMembers || 0);
+        if (diff !== 0) return diff * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'onboarding') {
+        const diff = (mA?.onboardingScore || 0) - (mB?.onboardingScore || 0);
+        if (diff !== 0) return diff * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'lastActive') {
+        const msA = mA?.latestLoginMs ?? null;
+        const msB = mB?.latestLoginMs ?? null;
+        if (msA === null && msB === null) {
+          return (a.name || '').localeCompare(b.name || '', lang);
+        }
+        if (msA === null) return 1;
+        if (msB === null) return -1;
+        if (msA !== msB) return (msA - msB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'subscription') {
+        const idxA = subscriptionLevels.indexOf(a.subscriptionLevel);
+        const idxB = subscriptionLevels.indexOf(b.subscriptionLevel);
+        if (idxA !== idxB) return (idxA - idxB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'status') {
+        const activeA = a.isActive !== false ? 0 : 1;
+        const activeB = b.isActive !== false ? 0 : 1;
+        if (activeA !== activeB) return (activeA - activeB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      return 0;
+    });
+  }, [clubs, tierFilter, sortKey, sortDir, clubMetricsMap, lang]);
 
   const handleLogoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -201,6 +511,7 @@ export default function ClubsTab({
         logoUrl: uploadedLogoUrl || null,
         contacts,
         isActive: true,
+        deactivatedAt: null,
         createdAt: serverTimestamp(),
         integrations: { veoEnabled: false, wyscoutEnabled: false, catapultEnabled: false },
         aiSettings: {
@@ -213,8 +524,13 @@ export default function ClubsTab({
 
       const docRef = await addDoc(clubsRef, clubData);
 
-      // 4. Opret Klub-Admin brugerprofil i Firestore koblet til Firebase Auth UID
+      // 4. Opret Klubejer / Klub-Admin brugerprofil i Firestore koblet til Firebase Auth UID
       let adminCreated = false;
+      const roleDisplay =
+        contactAdminRole === UserRole.ClubOwner
+          ? tx(lang, 'Klubejer', 'Club Owner')
+          : tx(lang, 'Klub-Admin', 'Club Admin');
+
       if (shouldCreateAdminLogin && createdAuthUid) {
         await setDoc(doc(db, 'users', createdAuthUid), {
           authUid: createdAuthUid,
@@ -224,15 +540,22 @@ export default function ClubsTab({
           phone: primaryContact.phone.trim(),
           title:
             primaryContact.role.trim() ||
-            tx(lang, 'Klub Administrator', 'Club Administrator'),
-          role: UserRole.ClubAdmin,
+            (contactAdminRole === UserRole.ClubOwner
+              ? tx(lang, 'Klubejer', 'Club Owner')
+              : tx(lang, 'Klub Administrator', 'Club Administrator')),
+          role: contactAdminRole,
           secondaryRoles: [],
           subscriptionLevel: newClub.subscriptionLevel,
           clubId: docRef.id,
           clubName: newClub.name.trim(),
+          teamIds: [],
+          teamNames: [],
+          teamId: '',
+          teamName: '',
           country: newClub.country,
           isActive: true,
           isDTLStaff: false,
+          lastLoginAt: null,
           photoUrl: '',
           customPermissions: {},
           createdAt: serverTimestamp(),
@@ -245,23 +568,23 @@ export default function ClubsTab({
           ? inviteSent
             ? tx(
                 lang,
-                `Klubben "${newClub.name}" blev oprettet, og mail til valg af adgangskode er sendt til Klub-Admin (${cleanContactEmail}).`,
-                `Club "${newClub.name}" was created, and a password setup email was sent to Club Admin (${cleanContactEmail}).`
+                `Klubben "${newClub.name}" blev oprettet, og mail til valg af adgangskode er sendt til ${roleDisplay} (${cleanContactEmail}).`,
+                `Club "${newClub.name}" was created, and a password setup email was sent to ${roleDisplay} (${cleanContactEmail}).`
               )
             : tx(
                 lang,
-                `Klubben "${newClub.name}" og Klub-Admin (${cleanContactEmail}) blev oprettet, men invitationsmailen kunne ikke sendes automatisk.`,
-                `Club "${newClub.name}" and Club Admin (${cleanContactEmail}) were created, but the invite email could not be sent automatically.`
+                `Klubben "${newClub.name}" og ${roleDisplay} (${cleanContactEmail}) blev oprettet, men invitationsmailen kunne ikke sendes automatisk.`,
+                `Club "${newClub.name}" and ${roleDisplay} (${cleanContactEmail}) were created, but the invite email could not be sent automatically.`
               )
           : tx(
               lang,
-              `Klubben "${newClub.name}" og login for Klub-Admin (${cleanContactEmail}) blev oprettet.`,
-              `Club "${newClub.name}" and login for Club Admin (${cleanContactEmail}) were created.`
+              `Klubben "${newClub.name}" og login for ${roleDisplay} (${cleanContactEmail}) blev oprettet.`,
+              `Club "${newClub.name}" and login for ${roleDisplay} (${cleanContactEmail}) were created.`
             )
         : tx(
             lang,
-            `Klubben "${newClub.name}" blev oprettet med ID: ${docRef.id}`,
-            `Club "${newClub.name}" was created with ID: ${docRef.id}`
+            `Klubben "${newClub.name}" blev oprettet.`,
+            `Club "${newClub.name}" was created.`
           );
 
       onFeedback({
@@ -272,6 +595,7 @@ export default function ClubsTab({
       setNewClub(EMPTY_CLUB_FORM);
       setPrimaryContact(EMPTY_PRIMARY_CONTACT);
       setCreateAsClubAdmin(true);
+      setContactAdminRole(UserRole.ClubAdmin);
       setAdminAuthMode('invite');
       setAdminPassword('');
       setShowAdminPassword(false);
@@ -316,6 +640,37 @@ export default function ClubsTab({
     }
   };
 
+  const renderSortHeader = (key: ClubSortKey, label: string) => {
+    const isActive = sortKey === key;
+    return (
+      <button
+        type="button"
+        onClick={() => handleSort(key)}
+        className={`inline-flex items-center gap-1 uppercase tracking-wider transition-colors cursor-pointer ${
+          isActive ? 'text-orange-600' : 'text-neutral-500 hover:text-neutral-900'
+        }`}
+      >
+        <span>{label}</span>
+        {isActive ? (
+          sortDir === 'asc' ? (
+            <ArrowUp className="w-3 h-3 text-orange-500" />
+          ) : (
+            <ArrowDown className="w-3 h-3 text-orange-500" />
+          )
+        ) : (
+          <ArrowUpDown className="w-3 h-3 text-neutral-400" />
+        )}
+      </button>
+    );
+  };
+
+  const tierFilterOptions: { id: TierFilterGroup; label: string; count: number }[] = [
+    { id: 'all', label: tx(lang, 'Alle', 'All'), count: tierGroupCounts.all },
+    { id: 'grassroots', label: tx(lang, 'Bredde', 'Grassroots'), count: tierGroupCounts.grassroots },
+    { id: 'pro', label: tx(lang, 'Akademi / Pro', 'Academy / Pro'), count: tierGroupCounts.pro },
+    { id: 'federation', label: tx(lang, 'Forbund', 'Federation'), count: tierGroupCounts.federation },
+  ];
+
   return (
     <div className={GLOBAL_SPACING.stack}>
       {isCreatePanelOpen && canManageClubs && (
@@ -343,12 +698,12 @@ export default function ClubsTab({
               <div className="md:col-span-2">
                 <label className={UI_CLASSES.label}>{tx(lang, 'Klub Logo', 'Club Logo')}</label>
                 <div className="flex items-center gap-3">
-                  <div className="h-14 w-14 bg-neutral-100 rounded-lg flex items-center justify-center border border-neutral-200 overflow-hidden shrink-0">
+                  <div className="h-14 w-14 bg-white p-1 rounded-lg flex items-center justify-center border border-neutral-200 overflow-hidden shrink-0">
                     {logoPreview ? (
                       <img
                         src={logoPreview}
                         alt="Logo preview"
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-contain"
                       />
                     ) : (
                       <Shield className="w-5 h-5 text-neutral-400" />
@@ -535,17 +890,48 @@ export default function ClubsTab({
                 <span className="text-xs font-bold text-neutral-800">
                   {tx(
                     lang,
-                    'Opret også automatisk kontaktpersonen som Klub-Administrator med login',
-                    'Also automatically create this contact as a Club Administrator with login'
+                    'Opret også automatisk kontaktpersonen med klub-administrator login',
+                    'Also automatically create this contact with club administrator login'
                   )}
                 </span>
               </label>
 
               {createAsClubAdmin && (
-                <div className="pt-2.5 border-t border-neutral-200 bg-white border rounded-md p-2.5 space-y-2.5">
+                <div className="pt-2.5 border-t border-neutral-200 bg-white border rounded-md p-2.5 space-y-3">
+                  {/* Vælg rolle: Klubejer vs. Klub-Admin */}
+                  <div className="space-y-1.5">
+                    <span className={UI_CLASSES.label}>
+                      {tx(lang, 'Systemrolle for kontaktpersonen', 'System role for contact')}
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-neutral-200/70 p-0.5 rounded-md max-w-md">
+                      <button
+                        type="button"
+                        onClick={() => setContactAdminRole(UserRole.ClubOwner)}
+                        className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                          contactAdminRole === UserRole.ClubOwner
+                            ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                            : 'text-neutral-600 hover:text-neutral-900'
+                        }`}
+                      >
+                        {tx(lang, 'Klubejer (Club Owner)', 'Club Owner')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setContactAdminRole(UserRole.ClubAdmin)}
+                        className={`py-1.5 px-2 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                          contactAdminRole === UserRole.ClubAdmin
+                            ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
+                            : 'text-neutral-600 hover:text-neutral-900'
+                        }`}
+                      >
+                        {tx(lang, 'Klub-Admin (Administrator)', 'Club Admin')}
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="flex items-center justify-between gap-2">
                     <span className={UI_CLASSES.label}>
-                      {tx(lang, 'Login & Adgangskode til Klub-Admin', 'Club Admin Login & Password')}
+                      {tx(lang, 'Login & Adgangskode', 'Login & Password')}
                     </span>
                     <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600">
                       {adminAuthMode === 'invite'
@@ -585,8 +971,8 @@ export default function ClubsTab({
                     <p className="text-[11px] text-neutral-600 leading-relaxed">
                       {tx(
                         lang,
-                        'Anbefalet til rigtige klubber: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og Klub-Administratoren modtager en mail til selv at vælge sin adgangskode.',
-                        'Recommended for real clubs: The account is created with a random background secret, and the Club Administrator receives an email to set their own password.'
+                        'Anbefalet til rigtige klubber: Kontoen oprettes med en tilfældig sikkerhedskode i baggrunden, og kontaktpersonen modtager en mail til selv at vælge sin adgangskode.',
+                        'Recommended for real clubs: The account is created with a random background secret, and the contact person receives an email to set their own password.'
                       )}
                     </p>
                   ) : (
@@ -691,55 +1077,77 @@ export default function ClubsTab({
         </div>
       )}
 
+      {/* KLUB-TABEL */}
       <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
         <div
-          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-1 ${GLOBAL_SPACING.card}`}
+          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col xl:flex-row xl:items-center justify-between gap-3 ${GLOBAL_SPACING.card}`}
         >
           <div>
             <span className={UI_CLASSES.label}>
               {tx(lang, 'Organisationer', 'Organizations')}
             </span>
             <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
-              {tx(lang, 'Oprettede Klubber', 'Registered Clubs')} ({clubs.length})
+              {tx(lang, 'Oprettede Klubber', 'Registered Clubs')} ({displayedClubs.length})
             </h2>
           </div>
-          <span className="text-[10px] font-medium text-neutral-500">
-            {tx(
-              lang,
-              'Klik på en klub for at administrere kontaktpersoner, hold og brugere',
-              'Click a club to manage its contacts, teams, and users'
-            )}
-          </span>
+
+          {/* ABONNEMENTS-FILTER CHIPS */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tierFilterOptions.map((opt) => {
+              const isSelected = tierFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTierFilter(opt.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-black border-black text-white'
+                      : 'bg-white border-neutral-200 text-neutral-600 hover:border-orange-500 hover:text-orange-600'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  <span
+                    className={`px-1 rounded text-[8px] font-black ${
+                      isSelected
+                        ? 'bg-orange-500 text-white'
+                        : 'bg-neutral-100 text-neutral-500'
+                    }`}
+                  >
+                    {opt.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-neutral-200">
-            <thead className="bg-white">
+            <thead className="bg-neutral-50">
               <tr>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Klub', 'Club')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('name', tx(lang, 'Klub', 'Club'))}
                 </th>
                 <th
                   className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
                 >
                   {tx(lang, 'Kontaktperson', 'Contact Person')}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Land', 'Country')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('members', tx(lang, 'Omfang', 'Scope'))}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Abonnement', 'Subscription')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('onboarding', tx(lang, 'Onboarding', 'Onboarding'))}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  Status
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('lastActive', tx(lang, 'Sidst aktiv', 'Last Active'))}
+                </th>
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('subscription', tx(lang, 'Abonnement', 'Subscription'))}
+                </th>
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('status', 'Status')}
                 </th>
                 {canManageClubs && (
                   <th
@@ -751,10 +1159,25 @@ export default function ClubsTab({
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-neutral-100">
-              {clubs.map((club: any) => {
+              {displayedClubs.map((club) => {
                 const contactsList: DTLClubContact[] = club.contacts || [];
                 const primary =
                   contactsList.find((c) => c.isPrimary) || contactsList[0] || null;
+                const metrics = clubMetricsMap.get(club.id);
+                const federationId = club.tenantConfig?.parentFederationId;
+                const federationName = federationId
+                  ? federationNameById.get(federationId) || federationId
+                  : null;
+                const lastActiveLabel = formatLastActive(
+                  metrics?.latestLoginMs ?? null,
+                  lang
+                );
+                const inactiveInfo =
+                  club.isActive === false
+                    ? getInactiveDurationInfo(club.deactivatedAt, lang)
+                    : null;
+                const score = metrics?.onboardingScore ?? 0;
+                const isFullyOnboarded = score === 5;
 
                 return (
                   <tr
@@ -762,17 +1185,18 @@ export default function ClubsTab({
                     onClick={() => onSelectClub(club.id)}
                     className="hover:bg-neutral-50 transition-colors cursor-pointer group"
                   >
+                    {/* KLUB + LOGO (hvid baggrund & object-contain) + LAND/FORBUND */}
                     <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <div className="flex items-center gap-2.5">
-                        <div className="h-8 w-8 bg-neutral-100 rounded-md flex items-center justify-center overflow-hidden border border-neutral-200 shrink-0">
+                      <div className="flex items-center gap-2.5" title={`ID: ${club.id}`}>
+                        <div className="h-9 w-9 bg-white p-1 rounded-md flex items-center justify-center overflow-hidden border border-neutral-200 shrink-0">
                           {club.logoUrl ? (
                             <img
                               src={club.logoUrl}
                               alt={club.name}
-                              className="h-full w-full object-cover"
+                              className="h-full w-full object-contain"
                             />
                           ) : (
-                            <span className="text-[10px] font-black text-neutral-600">
+                            <span className="text-[10px] font-black text-neutral-500">
                               {club.name ? club.name.substring(0, 2).toUpperCase() : 'DT'}
                             </span>
                           )}
@@ -781,12 +1205,15 @@ export default function ClubsTab({
                           <div className="text-xs font-bold text-neutral-900 group-hover:text-orange-600 transition-colors">
                             {club.name}
                           </div>
-                          <div className="text-[10px] text-neutral-400 font-mono">
-                            {club.id}
+                          <div className="text-[11px] text-neutral-500">
+                            {getCountryName(club.country, lang)}
+                            {federationName ? ` · ${federationName}` : ''}
                           </div>
                         </div>
                       </div>
                     </td>
+
+                    {/* KONTAKTPERSON */}
                     <td className={GLOBAL_SPACING.cell}>
                       {primary ? (
                         <div>
@@ -808,27 +1235,98 @@ export default function ClubsTab({
                         </span>
                       )}
                     </td>
-                    <td
-                      className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-xs text-neutral-600`}
-                    >
-                      {getCountryName(club.country, lang)}
+
+                    {/* OMFANG: HOLD, SPILLERE & STAB */}
+                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                      <div className="text-xs font-bold text-neutral-900">
+                        {metrics?.activeTeamCount ?? 0} {tx(lang, 'hold', 'teams')}
+                      </div>
+                      <div className="text-[11px] text-neutral-500">
+                        {metrics?.playerCount ?? 0} {tx(lang, 'spillere', 'players')} ·{' '}
+                        {metrics?.staffCount ?? 0} {tx(lang, 'stab', 'staff')}
+                      </div>
                     </td>
+
+                    {/* ONBOARDING & SUNDHEDSSTATUS (5-PUNKTS BAR) */}
+                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                      <div
+                        title={metrics?.onboardingTooltip || ''}
+                        className="inline-flex flex-col gap-1 min-w-[92px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-[9px] font-black uppercase tracking-wider ${
+                              isFullyOnboarded ? 'text-neutral-900' : 'text-orange-600'
+                            }`}
+                          >
+                            {score}/5 {tx(lang, 'klar', 'ready')}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-5 gap-0.5 w-24">
+                          {[0, 1, 2, 3, 4].map((step) => (
+                            <span
+                              key={step}
+                              className={`h-1.5 rounded-full ${
+                                step < score
+                                  ? isFullyOnboarded
+                                    ? 'bg-neutral-900'
+                                    : 'bg-orange-500'
+                                  : 'bg-neutral-200'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </td>
+
+                    {/* SIDST AKTIV */}
+                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                      {lastActiveLabel ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-neutral-600">
+                          <Clock className="w-3 h-3 text-neutral-400 shrink-0" />
+                          {lastActiveLabel}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-orange-500/40 bg-orange-50 text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                          {tx(lang, 'Afventer login', 'Pending login')}
+                        </span>
+                      )}
+                    </td>
+
+                    {/* ABONNEMENT */}
                     <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
                       <span className="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded bg-white text-neutral-900 border border-neutral-900">
                         {club.subscriptionLevel}
                       </span>
                     </td>
+
+                    {/* STATUS + INAKTIV-TÆLLER */}
                     <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <span
-                        className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${getStatusBadge(
-                          club.isActive
-                        )}`}
-                      >
-                        {club.isActive !== false
-                          ? tx(lang, 'Aktiv', 'Active')
-                          : tx(lang, 'Inaktiv', 'Inactive')}
-                      </span>
+                      <div className="flex flex-col items-start gap-1">
+                        <span
+                          className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${getStatusBadge(
+                            club.isActive
+                          )}`}
+                        >
+                          {club.isActive !== false
+                            ? tx(lang, 'Aktiv', 'Active')
+                            : tx(lang, 'Inaktiv', 'Inactive')}
+                        </span>
+                        {inactiveInfo && (
+                          <span
+                            className={`text-[10px] leading-none ${
+                              inactiveInfo.isStale
+                                ? 'font-bold text-orange-600'
+                                : 'text-neutral-400'
+                            }`}
+                          >
+                            {inactiveInfo.label}
+                          </span>
+                        )}
+                      </div>
                     </td>
+
+                    {/* HANDLING */}
                     {canManageClubs && (
                       <td
                         className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-right`}
@@ -859,26 +1357,32 @@ export default function ClubsTab({
                               >
                                 {tx(lang, 'Gendan', 'Restore')}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onDeleteConfirm({
-                                    type: 'club',
-                                    id: club.id,
-                                    name: club.name,
-                                    mode: 'permanent',
-                                  })
-                                }
-                                title={tx(lang, 'Slet klub permanent', 'Delete club permanently')}
-                                aria-label={tx(
-                                  lang,
-                                  'Slet klub permanent',
-                                  'Delete club permanently'
-                                )}
-                                className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {canDeletePermanently && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onDeleteConfirm({
+                                      type: 'club',
+                                      id: club.id,
+                                      name: club.name,
+                                      mode: 'permanent',
+                                    })
+                                  }
+                                  title={tx(
+                                    lang,
+                                    'Slet klub permanent',
+                                    'Delete club permanently'
+                                  )}
+                                  aria-label={tx(
+                                    lang,
+                                    'Slet klub permanent',
+                                    'Delete club permanently'
+                                  )}
+                                  className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
@@ -887,10 +1391,10 @@ export default function ClubsTab({
                   </tr>
                 );
               })}
-              {clubs.length === 0 && (
+              {displayedClubs.length === 0 && (
                 <tr>
                   <td
-                    colSpan={canManageClubs ? 6 : 5}
+                    colSpan={canManageClubs ? 8 : 7}
                     className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
                   >
                     {tx(lang, 'Ingen klubber fundet.', 'No clubs found.')}

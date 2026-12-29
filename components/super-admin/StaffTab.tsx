@@ -1,7 +1,7 @@
 // components/super-admin/StaffTab.tsx
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   X,
   Lock,
@@ -17,6 +17,10 @@ import {
   Mail,
   Sparkles,
   Check,
+  Clock,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import {
   UserRole,
@@ -30,11 +34,12 @@ import { db } from '@/firebase/config';
 import {
   createAuthUserAsAdmin,
   inviteAuthUserAsAdmin,
+  sendUserPasswordReset,
   generateStrongPassword,
   validateStrongPassword,
   PASSWORD_MIN_LENGTH,
 } from '@/firebase/auth';
-import { setDoc, serverTimestamp, doc } from 'firebase/firestore';
+import { setDoc, updateDoc, serverTimestamp, doc } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
@@ -48,6 +53,7 @@ import {
   getRoleLabel,
   getStatusBadge,
   uploadUserPhoto,
+  getEffectiveDtlPermissions,
 } from './superAdminConfig';
 
 interface StaffTabProps {
@@ -64,9 +70,112 @@ interface StaffTabProps {
   onRefreshData: () => Promise<void>;
 }
 
+type StaffSortKey = 'name' | 'role' | 'permissions' | 'lastLogin' | 'status';
+type RoleFilterGroup = 'all' | 'leadership' | 'commercial' | 'product';
+
+const LEADERSHIP_ROLES: UserRole[] = [
+  UserRole.DTLOwner,
+  UserRole.DTLCEO,
+  UserRole.DTLCFO,
+  UserRole.DTLAdmin,
+];
+
+const COMMERCIAL_ROLES: UserRole[] = [UserRole.DTLSales, UserRole.DTLSupport];
+
+const PRODUCT_ROLES: UserRole[] = [
+  UserRole.Developer,
+  UserRole.Tester,
+  UserRole.DTLContent,
+  UserRole.CustomRole,
+];
+
+const PERMISSION_SHORT_LABELS: Record<
+  keyof DTLStaffPermissions,
+  { da: string; en: string }
+> = {
+  canManageClubs: { da: 'Klubber', en: 'Clubs' },
+  canManageUsers: { da: 'Brugere', en: 'Users' },
+  canViewFinances: { da: 'Økonomi', en: 'Finance' },
+  canManageGlobalLibrary: { da: 'Bibliotek', en: 'Library' },
+  canManageAICenter: { da: 'AI', en: 'AI' },
+  canManageAPIGateway: { da: 'API', en: 'API' },
+  canImpersonateUsers: { da: 'Support', en: 'Support' },
+  canManageDTLStaff: { da: 'Stab', en: 'Staff' },
+  canDeleteDataPermanently: { da: 'Slet data', en: 'Delete data' },
+};
+
+const isPrimaryFounderRecord = (staff: DTLUser) =>
+  staff.id === 'owner-carsten-hilding' ||
+  (staff.email || '').trim().toLowerCase() === 'carstenhilding@gmail.com';
+
+const isOwnerRecord = (staff: DTLUser) =>
+  isPrimaryFounderRecord(staff) ||
+  staff.role === UserRole.DTLOwner ||
+  staff.isOwner === true;
+
+const getStaffActivePermCount = (staff: DTLUser) => {
+  if (isOwnerRecord(staff)) return permissionLabels.length;
+  const perms = staff.customPermissions || {};
+  return permissionLabels.filter((p) => !!perms[p.key]).length;
+};
+
+const parseTimestampMs = (value: any): number | null => {
+  if (!value) return null;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  if (typeof value?.toDate === 'function') {
+    return value.toDate().getTime();
+  }
+  if (typeof value?.seconds === 'number') {
+    return value.seconds * 1000;
+  }
+  return null;
+};
+
+const formatLastLogin = (value: any, lang: string): string | null => {
+  const ms = parseTimestampMs(value);
+  if (!ms) return null;
+
+  const date = new Date(ms);
+  const now = new Date();
+  const diffMin = Math.floor((now.getTime() - ms) / 60000);
+
+  if (diffMin < 2) {
+    return tx(lang, 'Lige nu', 'Just now');
+  }
+  if (diffMin < 60) {
+    return tx(lang, `For ${diffMin} min. siden`, `${diffMin}m ago`);
+  }
+
+  const isSameDay =
+    date.getDate() === now.getDate() &&
+    date.getMonth() === now.getMonth() &&
+    date.getFullYear() === now.getFullYear();
+
+  const locale = lang === 'en' ? 'en-GB' : 'da-DK';
+  const timeStr = date.toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (isSameDay) {
+    return tx(lang, `I dag kl. ${timeStr}`, `Today at ${timeStr}`);
+  }
+
+  const dateStr = date.toLocaleDateString(locale, {
+    day: 'numeric',
+    month: 'short',
+    year: date.getFullYear() !== now.getFullYear() ? 'numeric' : undefined,
+  });
+
+  return `${dateStr} · ${timeStr}`;
+};
+
 export default function StaffTab({
   lang,
-  ownerRecord,
   dtlStaffMembers,
   isCreatePanelOpen,
   onCloseCreatePanel,
@@ -79,7 +188,10 @@ export default function StaffTab({
 }: StaffTabProps) {
   const isEn = lang === 'en';
   const { user: currentUser } = useUser();
-  const isCurrentUserOwner = currentUser?.role === UserRole.DTLOwner;
+  const isCurrentUserOwner =
+    currentUser?.role === UserRole.DTLOwner || currentUser?.isOwner === true;
+  const canDeletePermanently =
+    getEffectiveDtlPermissions(currentUser).canDeleteDataPermanently;
 
   const [newStaff, setNewStaff] = useState(EMPTY_STAFF_FORM);
   const [authMode, setAuthMode] = useState<'invite' | 'manual'>('invite');
@@ -91,13 +203,183 @@ export default function StaffTab({
   const [staffPhotoFile, setStaffPhotoFile] = useState<File | null>(null);
   const [staffPhotoPreview, setStaffPhotoPreview] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
+  const [sendingResetId, setSendingResetId] = useState<string | null>(null);
+
+  // Sortering & Rolle-filter
+  const [sortKey, setSortKey] = useState<StaffSortKey>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [roleFilter, setRoleFilter] = useState<RoleFilterGroup>('all');
 
   const passwordCheck = validateStrongPassword(staffPassword);
+
+  const handleSort = (key: StaffSortKey) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'permissions' || key === 'lastLogin' ? 'desc' : 'asc');
+    }
+  };
+
+  const roleGroupCounts = useMemo(() => {
+    let leadership = 0;
+    let commercial = 0;
+    let product = 0;
+
+    dtlStaffMembers.forEach((s) => {
+      if (LEADERSHIP_ROLES.includes(s.role)) leadership += 1;
+      else if (COMMERCIAL_ROLES.includes(s.role)) commercial += 1;
+      else if (PRODUCT_ROLES.includes(s.role)) product += 1;
+    });
+
+    return {
+      all: dtlStaffMembers.length,
+      leadership,
+      commercial,
+      product,
+    };
+  }, [dtlStaffMembers]);
+
+  const displayedStaff = useMemo(() => {
+    const filtered = dtlStaffMembers.filter((s) => {
+      if (roleFilter === 'leadership') return LEADERSHIP_ROLES.includes(s.role);
+      if (roleFilter === 'commercial') return COMMERCIAL_ROLES.includes(s.role);
+      if (roleFilter === 'product') return PRODUCT_ROLES.includes(s.role);
+      return true;
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+
+    return [...filtered].sort((a, b) => {
+      if (sortKey === 'name') {
+        return (a.name || '').localeCompare(b.name || '', lang) * dir;
+      }
+      if (sortKey === 'role') {
+        const cmp = getRoleLabel(a.role, lang).localeCompare(
+          getRoleLabel(b.role, lang),
+          lang
+        );
+        return cmp !== 0
+          ? cmp * dir
+          : (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'permissions') {
+        const countA = getStaffActivePermCount(a);
+        const countB = getStaffActivePermCount(b);
+        if (countA !== countB) return (countA - countB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'lastLogin') {
+        const msA = parseTimestampMs(a.lastLoginAt);
+        const msB = parseTimestampMs(b.lastLoginAt);
+        if (msA === null && msB === null) {
+          return (a.name || '').localeCompare(b.name || '', lang);
+        }
+        if (msA === null) return 1;
+        if (msB === null) return -1;
+        if (msA !== msB) return (msA - msB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      if (sortKey === 'status') {
+        const activeA = a.isActive !== false ? 0 : 1;
+        const activeB = b.isActive !== false ? 0 : 1;
+        if (activeA !== activeB) return (activeA - activeB) * dir;
+        return (a.name || '').localeCompare(b.name || '', lang);
+      }
+      return 0;
+    });
+  }, [dtlStaffMembers, roleFilter, sortKey, sortDir, lang]);
 
   const handleStaffRoleChange = (selectedRole: UserRole) => {
     setNewStaff({ ...newStaff, role: selectedRole });
     if (dtlRolePresets[selectedRole]) {
       setDtlPermissions({ ...dtlRolePresets[selectedRole].permissions });
+    }
+  };
+
+  const handleInlineRoleChange = async (staff: DTLUser, nextRole: UserRole) => {
+    if (nextRole === staff.role || updatingRoleId) return;
+    if (nextRole === UserRole.DTLOwner && !isCurrentUserOwner) return;
+
+    setUpdatingRoleId(staff.id);
+    onFeedback(null);
+
+    try {
+      const nextPermissions =
+        nextRole === UserRole.DTLOwner
+          ? FULL_OWNER_PERMISSIONS
+          : dtlRolePresets[nextRole]?.permissions
+          ? { ...dtlRolePresets[nextRole].permissions }
+          : staff.customPermissions || {};
+
+      await updateDoc(doc(db, 'users', staff.id), {
+        role: nextRole,
+        isOwner: nextRole === UserRole.DTLOwner,
+        customPermissions: nextPermissions,
+        updatedAt: serverTimestamp(),
+      });
+
+      onFeedback({
+        type: 'success',
+        text: tx(
+          lang,
+          `Rollen for "${staff.name}" blev ændret til ${getRoleLabel(nextRole, lang)}.`,
+          `Role for "${staff.name}" was updated to ${getRoleLabel(nextRole, lang)}.`
+        ),
+      });
+      await onRefreshData();
+    } catch (error) {
+      console.error('Error updating staff role:', error);
+      onFeedback({
+        type: 'error',
+        text: tx(
+          lang,
+          'Kunne ikke ændre medarbejderens rolle.',
+          'Could not update staff role.'
+        ),
+      });
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
+  const handleSendPasswordReset = async (staff: DTLUser) => {
+    const cleanEmail = (staff.email || '').trim().toLowerCase();
+    if (!cleanEmail || sendingResetId) return;
+
+    setSendingResetId(staff.id);
+    onFeedback(null);
+
+    try {
+      await sendUserPasswordReset(cleanEmail);
+      onFeedback({
+        type: 'success',
+        text: tx(
+          lang,
+          `Mail til valg/nulstilling af adgangskode er sendt til ${cleanEmail}.`,
+          `Password setup/reset email has been sent to ${cleanEmail}.`
+        ),
+      });
+    } catch (error: any) {
+      console.error('Error sending staff password reset:', error);
+      let errorText = tx(
+        lang,
+        'Kunne ikke sende mail til nulstilling af adgangskode.',
+        'Could not send password reset email.'
+      );
+      if (error?.code === 'auth/user-not-found') {
+        errorText = tx(
+          lang,
+          `Emailen ${cleanEmail} findes ikke i Firebase Login endnu.`,
+          `Email ${cleanEmail} is not registered in Firebase Auth yet.`
+        );
+      } else if (error?.code === 'auth/invalid-email') {
+        errorText = tx(lang, 'Email-adressen er ugyldig.', 'The email address is invalid.');
+      }
+      onFeedback({ type: 'error', text: errorText });
+    } finally {
+      setSendingResetId(null);
     }
   };
 
@@ -196,7 +478,6 @@ export default function StaffTab({
     try {
       const cleanEmail = newStaff.email.trim().toLowerCase();
 
-      // 1. Opret rigtigt Firebase Auth login (invitation eller stærk manuel kode) uden at logge Super Admin ud
       let createdUid = '';
       let inviteSent = false;
 
@@ -209,13 +490,11 @@ export default function StaffTab({
         createdUid = manualResult.uid;
       }
 
-      // 2. Upload evt. profilbillede
       let uploadedPhotoUrl = '';
       if (staffPhotoFile) {
         uploadedPhotoUrl = await uploadUserPhoto(staffPhotoFile);
       }
 
-      // 3. Gem DTL-medarbejderen i Firestore koblet til Firebase Auth UID
       const staffData = {
         authUid: createdUid,
         name: newStaff.name.trim(),
@@ -237,6 +516,7 @@ export default function StaffTab({
         country: newStaff.country,
         customPermissions:
           newStaff.role === UserRole.DTLOwner ? FULL_OWNER_PERMISSIONS : dtlPermissions,
+        lastLoginAt: null,
         createdAt: serverTimestamp(),
       };
 
@@ -334,66 +614,51 @@ export default function StaffTab({
     );
   };
 
+  const renderSortHeader = (key: StaffSortKey, label: string) => {
+    const isActive = sortKey === key;
+    return (
+      <button
+        type="button"
+        onClick={() => handleSort(key)}
+        className={`inline-flex items-center gap-1 uppercase tracking-wider transition-colors cursor-pointer ${
+          isActive ? 'text-orange-600' : 'text-neutral-500 hover:text-neutral-900'
+        }`}
+      >
+        <span>{label}</span>
+        {isActive ? (
+          sortDir === 'asc' ? (
+            <ArrowUp className="w-3 h-3 text-orange-500" />
+          ) : (
+            <ArrowDown className="w-3 h-3 text-orange-500" />
+          )
+        ) : (
+          <ArrowUpDown className="w-3 h-3 text-neutral-400" />
+        )}
+      </button>
+    );
+  };
+
+  const selectableInlineRoles = isCurrentUserOwner
+    ? dtlStaffRoles
+    : dtlStaffRoles.filter((r) => r !== UserRole.DTLOwner);
+
+  const roleFilterOptions: { id: RoleFilterGroup; label: string; count: number }[] = [
+    { id: 'all', label: tx(lang, 'Alle', 'All'), count: roleGroupCounts.all },
+    { id: 'leadership', label: tx(lang, 'Ledelse', 'Leadership'), count: roleGroupCounts.leadership },
+    {
+      id: 'commercial',
+      label: tx(lang, 'Salg & Support', 'Sales & Support'),
+      count: roleGroupCounts.commercial,
+    },
+    {
+      id: 'product',
+      label: tx(lang, 'Tech & Indhold', 'Tech & Content'),
+      count: roleGroupCounts.product,
+    },
+  ];
+
   return (
     <div className={GLOBAL_SPACING.stack}>
-      {/* OWNER STATUS BAR */}
-      <div
-        onClick={() => onSelectProfileUser(ownerRecord)}
-        className={`bg-neutral-950 rounded-lg border border-neutral-800 hover:border-orange-500/60 transition-colors text-white flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 cursor-pointer ${GLOBAL_SPACING.card}`}
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-orange-500 text-white font-black text-xs flex items-center justify-center shrink-0 overflow-hidden">
-            {ownerRecord.photoUrl ? (
-              <img
-                src={ownerRecord.photoUrl}
-                alt={ownerRecord.name}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              'CH'
-            )}
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-white">
-                {ownerRecord.name || 'Carsten Hilding Larsen'}
-              </h2>
-              <span className="bg-orange-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-wider">
-                Founder & Owner
-              </span>
-              <span className="bg-neutral-900 text-neutral-300 border border-neutral-700 text-[8px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider">
-                Root Access (8/8)
-              </span>
-            </div>
-            <p className="text-[11px] text-neutral-400 mt-0.5">
-              {ownerRecord.email || 'carstenhilding@gmail.com'}
-              {ownerRecord.phone ? ` · ${ownerRecord.phone}` : ''} ·{' '}
-              {tx(
-                lang,
-                'Klik for at åbne adressekort & billede.',
-                'Click to open profile card & photo.'
-              )}
-            </p>
-          </div>
-        </div>
-
-        {/* Teknisk synkroniseringsknap: Kun synlig for Ejer */}
-        {isCurrentUserOwner && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleEnsureOwnerProfile();
-            }}
-            disabled={isSubmitting}
-            className="bg-white hover:bg-orange-500 hover:text-white text-neutral-900 text-[10px] font-black uppercase tracking-wider py-1.5 px-3 rounded-md transition-colors shrink-0 flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
-            {tx(lang, 'Synkroniser Ejer-Profil', 'Sync Owner Profile')}
-          </button>
-        )}
-      </div>
-
       {/* OPRET DTL MEDARBEJDER */}
       {isCreatePanelOpen && (
         <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
@@ -683,7 +948,7 @@ export default function StaffTab({
                     value={newStaff.role}
                     onChange={(e) => handleStaffRoleChange(e.target.value as UserRole)}
                   >
-                    {dtlStaffRoles.map((role) => (
+                    {selectableInlineRoles.map((role) => (
                       <option key={role} value={role}>
                         {getRoleLabel(role, lang)}
                       </option>
@@ -705,7 +970,7 @@ export default function StaffTab({
                 </div>
               </div>
 
-              {/* Højre: 8 Granulære Toggles */}
+              {/* Højre: Granulære Toggles */}
               <div
                 className={`lg:col-span-7 bg-neutral-950 rounded-lg border border-neutral-800 text-white flex flex-col justify-between ${GLOBAL_SPACING.card}`}
               >
@@ -728,8 +993,14 @@ export default function StaffTab({
                       </p>
                     </div>
                     <span className="text-[9px] bg-neutral-900 text-orange-500 px-2 py-0.5 rounded font-black uppercase border border-orange-500/30">
-                      {Object.values(dtlPermissions).filter(Boolean).length} / 8{' '}
-                      {tx(lang, 'Aktive', 'Active')}
+                      {
+                        permissionLabels.filter((p) =>
+                          newStaff.role === UserRole.DTLOwner
+                            ? true
+                            : !!dtlPermissions[p.key]
+                        ).length
+                      }{' '}
+                      / {permissionLabels.length} {tx(lang, 'Aktive', 'Active')}
                     </span>
                   </div>
 
@@ -811,47 +1082,83 @@ export default function StaffTab({
       {/* TABEL OVER DTL ANSATTE */}
       <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
         <div
-          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-1 ${GLOBAL_SPACING.card}`}
+          className={`border-b border-neutral-200 bg-neutral-50 flex flex-col xl:flex-row xl:items-center justify-between gap-3 ${GLOBAL_SPACING.card}`}
         >
           <div>
             <span className={UI_CLASSES.label}>Down The Line Backoffice</span>
             <h2 className="text-xs 2xl:text-sm font-black uppercase tracking-wider text-neutral-900">
               {tx(lang, 'DTL Stab & Medarbejdere', 'DTL Staff & Employees')} (
-              {dtlStaffMembers.length})
+              {displayedStaff.length})
             </h2>
           </div>
-          <span className="text-[10px] font-medium text-neutral-500">
-            {tx(
-              lang,
-              'Klik på en medarbejder for at se eller redigere adressekort',
-              'Click an employee to view or edit profile card'
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* ROLLE-FILTER CHIPS */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {roleFilterOptions.map((opt) => {
+                const isSelected = roleFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRoleFilter(opt.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-black border-black text-white'
+                        : 'bg-white border-neutral-200 text-neutral-600 hover:border-orange-500 hover:text-orange-600'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span
+                      className={`px-1 rounded text-[8px] font-black ${
+                        isSelected
+                          ? 'bg-orange-500 text-white'
+                          : 'bg-neutral-100 text-neutral-500'
+                      }`}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Diskret ejer-synkronisering (kun synlig for Ejer) */}
+            {isCurrentUserOwner && (
+              <button
+                type="button"
+                onClick={handleEnsureOwnerProfile}
+                disabled={isSubmitting}
+                title={tx(lang, 'Synkroniser ejer-profil i Firestore', 'Sync owner profile in Firestore')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-neutral-200 bg-white hover:border-orange-500 hover:text-orange-600 text-neutral-700 text-[9px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 text-orange-500 ${isSubmitting ? 'animate-spin' : ''}`}
+                />
+                <span>{tx(lang, 'Synkroniser Ejer-Profil', 'Sync Owner')}</span>
+              </button>
             )}
-          </span>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-neutral-200">
-            <thead className="bg-white">
+            <thead className="bg-neutral-50">
               <tr>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Medarbejder', 'Employee')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('name', tx(lang, 'Medarbejder', 'Employee'))}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'DTL Rolle', 'DTL Role')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('role', tx(lang, 'DTL Rolle', 'DTL Role'))}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  {tx(lang, 'Aktive Beføjelser', 'Active Permissions')}
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('permissions', tx(lang, 'Aktive Beføjelser', 'Active Permissions'))}
                 </th>
-                <th
-                  className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
-                >
-                  Status
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('lastLogin', tx(lang, 'Sidst aktiv', 'Last Active'))}
+                </th>
+                <th className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold`}>
+                  {renderSortHeader('status', 'Status')}
                 </th>
                 <th
                   className={`${GLOBAL_SPACING.cell} text-right text-[9px] font-bold text-neutral-500 uppercase tracking-wider`}
@@ -861,17 +1168,25 @@ export default function StaffTab({
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-neutral-100">
-              {dtlStaffMembers.map((staff: any) => {
-                const isOwnerRow =
-                  staff.email === 'carstenhilding@gmail.com' ||
-                  staff.role === UserRole.DTLOwner ||
-                  staff.isOwner;
+              {displayedStaff.map((staff: DTLUser) => {
+                const isPrimaryFounder = isPrimaryFounderRecord(staff);
+                const isOwnerRow = isOwnerRecord(staff);
+                const isSelf = staff.id === currentUser?.id;
+
+                const canChangeRoleInTable =
+                  !isPrimaryFounder && !isSelf && (isCurrentUserOwner || !isOwnerRow);
+
+                const canDeactivateOrDelete =
+                  !isPrimaryFounder && !isOwnerRow && !isSelf;
+
                 const perms = isOwnerRow
                   ? FULL_OWNER_PERMISSIONS
                   : staff.customPermissions || {};
-                const activePermCount = Object.values(perms).filter(Boolean).length;
+                const activePermCount = getStaffActivePermCount(staff);
                 const badgeStyle =
                   dtlRolePresets[staff.role]?.badgeColor || 'bg-neutral-900 text-white';
+
+                const lastLoginLabel = formatLastLogin(staff.lastLoginAt, lang);
 
                 return (
                   <tr
@@ -883,11 +1198,16 @@ export default function StaffTab({
                       <div className="flex items-center gap-2.5">
                         {renderAvatar(staff.name, staff.photoUrl, isOwnerRow)}
                         <div>
-                          <div className="text-xs font-bold text-neutral-900 group-hover:text-orange-600 transition-colors flex items-center gap-1.5">
+                          <div className="text-xs font-bold text-neutral-900 group-hover:text-orange-600 transition-colors flex flex-wrap items-center gap-1.5">
                             {staff.name || tx(lang, 'Unavngivet', 'Unnamed')}
                             {isOwnerRow && (
                               <span className="text-[8px] bg-black text-orange-500 px-1.5 py-0.5 rounded font-black uppercase tracking-wider">
                                 {tx(lang, 'Ejer', 'Owner')}
+                              </span>
+                            )}
+                            {isSelf && (
+                              <span className="text-[8px] bg-neutral-100 border border-neutral-200 text-neutral-600 px-1.5 py-0.5 rounded font-bold uppercase tracking-wider">
+                                {tx(lang, 'Dig', 'You')}
                               </span>
                             )}
                           </div>
@@ -897,38 +1217,96 @@ export default function StaffTab({
                         </div>
                       </div>
                     </td>
-                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
-                      <span
-                        className={`px-2 py-0.5 inline-flex text-[9px] font-black uppercase tracking-wider rounded ${badgeStyle}`}
-                      >
-                        {getRoleLabel(staff.role, lang)}
-                      </span>
+
+                    {/* DTL ROLLE (Redigerbar direkte i tabellen) */}
+                    <td
+                      className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {canChangeRoleInTable ? (
+                        <select
+                          value={staff.role}
+                          disabled={updatingRoleId === staff.id}
+                          onChange={(e) =>
+                            handleInlineRoleChange(staff, e.target.value as UserRole)
+                          }
+                          aria-label={tx(lang, 'Skift DTL rolle', 'Change DTL role')}
+                          className="bg-neutral-900 text-white text-[9px] font-black uppercase tracking-wider rounded px-2.5 py-1 border border-neutral-800 hover:border-orange-500 focus:outline-none focus:border-orange-500 cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          {selectableInlineRoles.map((role) => (
+                            <option
+                              key={role}
+                              value={role}
+                              className="bg-white text-neutral-900 font-bold"
+                            >
+                              {getRoleLabel(role, lang)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span
+                          className={`px-2 py-0.5 inline-flex text-[9px] font-black uppercase tracking-wider rounded ${badgeStyle}`}
+                        >
+                          {getRoleLabel(staff.role, lang)}
+                        </span>
+                      )}
                     </td>
+
+                    {/* PRÆCISE RETTIGHEDS-BADGES */}
                     <td className={GLOBAL_SPACING.cell}>
                       <div className="flex flex-wrap items-center gap-1 max-w-md">
                         {isOwnerRow ? (
                           <span className="text-[10px] font-black uppercase tracking-wider text-orange-600">
-                            {tx(lang, 'Fuld Systemadgang (8/8)', 'Full System Access (8/8)')}
+                            {tx(
+                              lang,
+                              `Fuld Systemadgang (${permissionLabels.length}/${permissionLabels.length})`,
+                              `Full System Access (${permissionLabels.length}/${permissionLabels.length})`
+                            )}
                           </span>
                         ) : (
                           <>
                             <span className="text-[10px] font-bold text-neutral-900 mr-1">
-                              {activePermCount}/8
+                              {activePermCount}/{permissionLabels.length}
                             </span>
                             {permissionLabels
-                              .filter((p) => perms[p.key])
-                              .map((p) => (
-                                <span
-                                  key={p.key}
-                                  className="text-[9px] font-bold uppercase tracking-tight bg-neutral-100 text-neutral-700 px-1.5 py-0.5 rounded border border-neutral-200"
-                                >
-                                  {(isEn ? p.labelEn : p.labelDa).split(' ')[0]}
-                                </span>
-                              ))}
+                              .filter((p) => !!perms[p.key])
+                              .map((p) => {
+                                const shortLabel = PERMISSION_SHORT_LABELS[p.key];
+                                return (
+                                  <span
+                                    key={p.key}
+                                    title={isEn ? p.labelEn : p.labelDa}
+                                    className="text-[9px] font-bold uppercase tracking-tight bg-neutral-100 text-neutral-700 px-1.5 py-0.5 rounded border border-neutral-200"
+                                  >
+                                    {shortLabel
+                                      ? isEn
+                                        ? shortLabel.en
+                                        : shortLabel.da
+                                      : isEn
+                                      ? p.labelEn
+                                      : p.labelDa}
+                                  </span>
+                                );
+                              })}
                           </>
                         )}
                       </div>
                     </td>
+
+                    {/* LOGIN-STATUS / SIDST AKTIV */}
+                    <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
+                      {lastLoginLabel ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-neutral-600">
+                          <Clock className="w-3 h-3 text-neutral-400 shrink-0" />
+                          {lastLoginLabel}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-orange-500/40 bg-orange-50 text-[9px] font-bold uppercase tracking-wider text-orange-600">
+                          {tx(lang, 'Afventer login', 'Pending login')}
+                        </span>
+                      )}
+                    </td>
+
                     <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap`}>
                       <span
                         className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded ${getStatusBadge(
@@ -940,11 +1318,31 @@ export default function StaffTab({
                           : tx(lang, 'Inaktiv', 'Inactive')}
                       </span>
                     </td>
+
                     <td
                       className={`${GLOBAL_SPACING.cell} whitespace-nowrap text-right`}
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="inline-flex items-center gap-2">
+                        {staff.email && (
+                          <button
+                            type="button"
+                            onClick={() => handleSendPasswordReset(staff)}
+                            disabled={sendingResetId === staff.id}
+                            title={tx(
+                              lang,
+                              'Gensend invitation / nulstil adgangskode',
+                              'Resend invite / reset password'
+                            )}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-[9px] font-bold uppercase tracking-wider text-neutral-700 hover:border-orange-500 hover:text-orange-600 disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            <KeyRound className="w-3 h-3 text-orange-500" />
+                            {sendingResetId === staff.id
+                              ? tx(lang, 'Sender...', 'Sending...')
+                              : tx(lang, 'Send kode', 'Send link')}
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() =>
@@ -955,7 +1353,8 @@ export default function StaffTab({
                           <Sliders className="w-3 h-3" />
                           {tx(lang, 'Adgang', 'Access')}
                         </button>
-                        {!isOwnerRow && (
+
+                        {canDeactivateOrDelete && (
                           <>
                             {staff.isActive !== false ? (
                               <button
@@ -982,22 +1381,24 @@ export default function StaffTab({
                                 {tx(lang, 'Gendan', 'Restore')}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onDeleteConfirm({
-                                  type: 'user',
-                                  id: staff.id,
-                                  name: staff.name || staff.email || staff.id,
-                                  mode: 'permanent',
-                                })
-                              }
-                              title={tx(lang, 'Slet permanent', 'Delete permanently')}
-                              aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
-                              className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {canDeletePermanently && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDeleteConfirm({
+                                    type: 'user',
+                                    id: staff.id,
+                                    name: staff.name || staff.email || staff.id,
+                                    mode: 'permanent',
+                                  })
+                                }
+                                title={tx(lang, 'Slet permanent', 'Delete permanently')}
+                                aria-label={tx(lang, 'Slet permanent', 'Delete permanently')}
+                                className="inline-flex items-center justify-center p-1 rounded-md border border-neutral-200 bg-white text-neutral-400 hover:border-orange-500 hover:bg-orange-500 hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </>
                         )}
                       </div>
@@ -1005,10 +1406,10 @@ export default function StaffTab({
                   </tr>
                 );
               })}
-              {dtlStaffMembers.length === 0 && (
+              {displayedStaff.length === 0 && (
                 <tr>
                   <td
-                    colSpan={5}
+                    colSpan={6}
                     className={`${GLOBAL_SPACING.cell} text-center text-xs text-neutral-400`}
                   >
                     {tx(lang, 'Ingen DTL-medarbejdere fundet.', 'No DTL staff members found.')}

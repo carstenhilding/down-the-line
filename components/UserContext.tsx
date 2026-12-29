@@ -1,9 +1,27 @@
 // components/UserContext.tsx
 'use client';
 
-import React, { createContext, useContext, useState, ReactNode, useEffect } from 'react';
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useRef,
+  useMemo,
+  useCallback,
+  ReactNode,
+  useEffect,
+} from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { auth, db } from '@/firebase/config';
 import { signOutUser } from '@/firebase/auth';
 import {
@@ -13,15 +31,34 @@ import {
   FULL_OWNER_PERMISSIONS,
 } from '@/lib/server/data';
 
+export interface SupportSessionState {
+  clubId: string;
+  clubName: string;
+  subscriptionLevel: SubscriptionLevel;
+  privacyShieldEnabled: boolean;
+  startedAt: number;
+}
+
 interface UserContextType {
   user: DTLUser;
   baseUser: DTLUser;
   isAuthLoading: boolean;
+  supportSession: SupportSessionState | null;
+  isSupportMode: boolean;
   setUser: (user: DTLUser) => void;
   updateSubscription: (level: SubscriptionLevel) => void;
+  startClubSupportSession: (club: {
+    id: string;
+    name: string;
+    subscriptionLevel: SubscriptionLevel;
+  }) => void;
+  togglePrivacyShield: () => void;
+  exitSupportSession: () => void;
 }
 
 const UserContext = createContext<UserContextType | undefined>(undefined);
+
+const SUPPORT_SESSION_STORAGE_KEY = 'dtl_zero_trust_support_session';
 
 const dtlStaffRoles: UserRole[] = [
   UserRole.DTLOwner,
@@ -36,6 +73,9 @@ const dtlStaffRoles: UserRole[] = [
   UserRole.CustomRole,
 ];
 
+const isAuthorizedDtlUser = (u: DTLUser | null | undefined): boolean =>
+  Boolean(u && (u.isOwner || u.isDTLStaff || dtlStaffRoles.includes(u.role)));
+
 export function UserProvider({
   children,
   initialUser,
@@ -46,6 +86,37 @@ export function UserProvider({
   const [baseUser, setBaseUser] = useState<DTLUser>(initialUser);
   const [user, setUser] = useState<DTLUser>(initialUser);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+  const [supportSession, setSupportSession] = useState<SupportSessionState | null>(null);
+  const recordedLoginIdRef = useRef<string | null>(null);
+
+  // Indlæs evt. aktiv support-session fra sessionStorage (kun for DTL-stab)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (!isAuthorizedDtlUser(baseUser)) {
+      sessionStorage.removeItem(SUPPORT_SESSION_STORAGE_KEY);
+      setSupportSession(null);
+      return;
+    }
+
+    try {
+      const saved = sessionStorage.getItem(SUPPORT_SESSION_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as SupportSessionState;
+        if (parsed?.clubId && parsed?.clubName) {
+          setSupportSession({
+            clubId: parsed.clubId,
+            clubName: parsed.clubName,
+            subscriptionLevel: parsed.subscriptionLevel || 'Starter',
+            privacyShieldEnabled: parsed.privacyShieldEnabled !== false,
+            startedAt: parsed.startedAt || Date.now(),
+          });
+        }
+      }
+    } catch {
+      sessionStorage.removeItem(SUPPORT_SESSION_STORAGE_KEY);
+    }
+  }, [baseUser]);
 
   useEffect(() => {
     let isMounted = true;
@@ -55,6 +126,7 @@ export function UserProvider({
 
       // Ingen aktiv Firebase Auth-session (dev-fallback i Cloud Shell, så du ikke låses ude)
       if (!firebaseUser) {
+        recordedLoginIdRef.current = null;
         setBaseUser(initialUser);
         setUser(initialUser);
         setIsAuthLoading(false);
@@ -125,7 +197,6 @@ export function UserProvider({
             setBaseUser(initialUser);
             setUser(initialUser);
           } else {
-            // Ukendt bruger i Firestore -> log ud og send tilbage til login
             await signOutUser();
             const pathLang = window.location.pathname.startsWith('/en') ? 'en' : 'da';
             window.location.href = `/${pathLang}/login`;
@@ -146,6 +217,18 @@ export function UserProvider({
           const pathLang = window.location.pathname.startsWith('/en') ? 'en' : 'da';
           window.location.href = `/${pathLang}/login`;
           return;
+        }
+
+        // Registrer sidst-aktiv tidspunkt én gang pr. session (kører stille i baggrunden)
+        let resolvedLastLoginAt = matchedData.lastLoginAt || null;
+        if (matchedId && recordedLoginIdRef.current !== matchedId) {
+          recordedLoginIdRef.current = matchedId;
+          resolvedLastLoginAt = Date.now();
+          updateDoc(doc(db, 'users', matchedId), {
+            lastLoginAt: serverTimestamp(),
+          }).catch((loginErr) => {
+            console.warn('Kunne ikke opdatere lastLoginAt:', loginErr);
+          });
         }
 
         // Hent klubnavn hvis clubId findes men clubName mangler
@@ -202,6 +285,7 @@ export function UserProvider({
             : matchedData.customPermissions,
           impersonatedByUserId: matchedData.impersonatedByUserId,
           privacyShieldEnabled: matchedData.privacyShieldEnabled,
+          lastLoginAt: resolvedLastLoginAt,
         };
 
         if (!isMounted) return;
@@ -222,16 +306,84 @@ export function UserProvider({
     };
   }, [initialUser]);
 
-  const updateSubscription = (level: SubscriptionLevel) => {
+  const updateSubscription = useCallback((level: SubscriptionLevel) => {
     setUser((prev) => ({
       ...prev,
       subscriptionLevel: level,
     }));
-  };
+  }, []);
+
+  const startClubSupportSession = useCallback(
+    (club: { id: string; name: string; subscriptionLevel: SubscriptionLevel }) => {
+      if (!isAuthorizedDtlUser(baseUser)) return;
+      const nextSession: SupportSessionState = {
+        clubId: club.id,
+        clubName: club.name,
+        subscriptionLevel: club.subscriptionLevel,
+        privacyShieldEnabled: true, // Zero-Trust standard: persondata sløret fra start
+        startedAt: Date.now(),
+      };
+      setSupportSession(nextSession);
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem(SUPPORT_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      }
+    },
+    [baseUser]
+  );
+
+  const togglePrivacyShield = useCallback(() => {
+    setSupportSession((prev) => {
+      if (!prev) return null;
+      const updated: SupportSessionState = {
+        ...prev,
+        privacyShieldEnabled: !prev.privacyShieldEnabled,
+      };
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem(SUPPORT_SESSION_STORAGE_KEY, JSON.stringify(updated));
+      }
+      return updated;
+    });
+  }, []);
+
+  const exitSupportSession = useCallback(() => {
+    setSupportSession(null);
+    if (typeof window !== 'undefined') {
+      sessionStorage.removeItem(SUPPORT_SESSION_STORAGE_KEY);
+    }
+  }, []);
+
+  // Når Support-visning er aktiv, agerer brugeren som Klub-Admin for den valgte klub
+  const effectiveUser = useMemo<DTLUser>(() => {
+    if (!supportSession || !isAuthorizedDtlUser(baseUser)) {
+      return user;
+    }
+    return {
+      ...user,
+      role: UserRole.ClubAdmin,
+      clubId: supportSession.clubId,
+      clubName: supportSession.clubName,
+      subscriptionLevel: supportSession.subscriptionLevel,
+      isDTLStaff: false,
+      isOwner: false,
+      impersonatedByUserId: baseUser.id,
+      privacyShieldEnabled: supportSession.privacyShieldEnabled,
+    };
+  }, [user, baseUser, supportSession]);
 
   return (
     <UserContext.Provider
-      value={{ user, baseUser, isAuthLoading, setUser, updateSubscription }}
+      value={{
+        user: effectiveUser,
+        baseUser,
+        isAuthLoading,
+        supportSession,
+        isSupportMode: Boolean(supportSession && isAuthorizedDtlUser(baseUser)),
+        setUser,
+        updateSubscription,
+        startClubSupportSession,
+        togglePrivacyShield,
+        exitSupportSession,
+      }}
     >
       {children}
     </UserContext.Provider>

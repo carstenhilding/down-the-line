@@ -15,7 +15,7 @@ import {
   ChevronDown,
   ChevronRight,
   BookOpen,
-  Calendar,
+  Building2,
   Activity,
   Shield,
   Wrench,
@@ -29,6 +29,7 @@ import { UserRole, DTLUser, SubscriptionLevel } from '@/lib/server/data';
 import { useLanguage } from './LanguageContext';
 import { useUser } from './UserContext';
 import UserProfileModal from './UserProfileModal';
+import SupportModeBanner from './SupportModeBanner';
 import { signOutUser } from '@/firebase/auth';
 
 // --- ÉN GLOBAL SPACING-REGEL FOR PROFIL-DROPDOWN ---
@@ -68,7 +69,7 @@ const modules = [
       { nameKey: 'exercise_catalog', path: '/trainer/library', icon: BookOpen },
     ],
   },
-  { nameKey: 'club', path: '/calendar', icon: Calendar },
+  { nameKey: 'club', path: '/club', icon: Building2 },
   { nameKey: 'players', path: '/profiles', icon: Users },
   { nameKey: 'video', path: '/analysis', icon: Users },
   { nameKey: 'scouting', path: '/scouting', icon: Shield },
@@ -86,7 +87,14 @@ export default function SecureLayoutClient({
   const searchParams = useSearchParams();
   const langContext = useLanguage();
 
-  const { user, baseUser, isAuthLoading, setUser } = useUser();
+  const {
+    user,
+    baseUser,
+    isAuthLoading,
+    isSupportMode,
+    setUser,
+    exitSupportSession,
+  } = useUser();
 
   const language = langContext?.language ?? lang;
   const setLanguage = langContext?.setLanguage ?? (() => console.warn('setLanguage not available'));
@@ -108,11 +116,12 @@ export default function SecureLayoutClient({
     baseUser.role === UserRole.Tester;
 
   const isSimulated =
-    user.role !== baseUser.role || user.subscriptionLevel !== baseUser.subscriptionLevel;
+    !isSupportMode &&
+    (user.role !== baseUser.role || user.subscriptionLevel !== baseUser.subscriptionLevel);
 
-  // --- ADGANGSKONTROL LOGIK ---
+  // --- ADGANGSKONTROL LOGIK (respekterer rolle-simulering & support-visning) ---
   const checkAccess = (role: UserRole, moduleKey: string) => {
-    const isDtlRole = [
+    const isSimulatedDtlRole = [
       UserRole.DTLOwner,
       UserRole.DTLCEO,
       UserRole.DTLCFO,
@@ -125,7 +134,7 @@ export default function SecureLayoutClient({
       UserRole.CustomRole,
     ].includes(role);
 
-    if (user.isOwner || isDtlRole) {
+    if (isSimulatedDtlRole) {
       return true;
     }
 
@@ -255,6 +264,7 @@ export default function SecureLayoutClient({
   };
 
   const handleLogout = () => {
+    exitSupportSession();
     setIsProfileOpen(false);
     setIsLoggingOut(true);
   };
@@ -300,18 +310,26 @@ export default function SecureLayoutClient({
 
   // Vent kort til den rigtige indloggede bruger er indlæst fra Firebase Auth, eller mens vi logger ud
   if (isAuthLoading || isLoggingOut) {
+    const isSuperAdminRoute = cleanCurrentRoute.startsWith('/super-admin');
+
+    const loadingText = isLoggingOut
+      ? lang === 'en'
+        ? 'Signing out...'
+        : 'Logger ud...'
+      : isSuperAdminRoute
+      ? lang === 'en'
+        ? 'Loading Down The Line - Staff Admin...'
+        : 'Indlæser Down The Line - medarbejder admin...'
+      : lang === 'en'
+      ? 'Loading workspace...'
+      : 'Indlæser arbejdsrum...';
+
     return (
       <div className="flex h-screen w-full items-center justify-center bg-[#F8FAFC] p-4">
         <div className="flex flex-col items-center gap-3 text-center">
           <div className="h-8 w-8 rounded-full border-2 border-neutral-200 border-t-orange-500 animate-spin" />
           <p className="text-[10px] font-black uppercase tracking-wider text-neutral-500">
-            {isLoggingOut
-              ? lang === 'en'
-                ? 'Signing out...'
-                : 'Logger ud...'
-              : lang === 'en'
-              ? 'Loading workspace...'
-              : 'Indlæser arbejdsrum...'}
+            {loadingText}
           </p>
         </div>
       </div>
@@ -499,7 +517,11 @@ export default function SecureLayoutClient({
                         {user.name}
                       </p>
                       <p className="text-[10px] text-neutral-400 truncate">
-                        {isDtlEmployee ? 'Down The Line' : user.clubName || (lang === 'da' ? 'Ukendt Klub' : 'Unknown Club')}
+                        {isSupportMode
+                          ? user.clubName
+                          : isDtlEmployee
+                          ? 'Down The Line'
+                          : user.clubName || (lang === 'da' ? 'Ukendt Klub' : 'Unknown Club')}
                       </p>
                       <div className="flex flex-wrap items-center gap-1 mt-1.5">
                         <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500 text-white">
@@ -508,6 +530,11 @@ export default function SecureLayoutClient({
                         <span className="text-[8px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-neutral-900 text-neutral-300 border border-neutral-700">
                           {user.subscriptionLevel}
                         </span>
+                        {isSupportMode && (
+                          <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-white text-neutral-900">
+                            {lang === 'da' ? 'Support-visning' : 'Support View'}
+                          </span>
+                        )}
                         {isSimulated && (
                           <span className="text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-white text-neutral-900">
                             {lang === 'da' ? 'Simuleret' : 'Simulated'}
@@ -579,8 +606,8 @@ export default function SecureLayoutClient({
                     </div>
                   </div>
 
-                  {/* DEVELOPER TOOLS (Kun for rigtige DTL-ansatte) */}
-                  {isDtlEmployee && (
+                  {/* DEVELOPER TOOLS (Kun for rigtige DTL-ansatte, skjules mens Support-visning er aktiv) */}
+                  {isDtlEmployee && !isSupportMode && (
                     <div className="bg-white">
                       <button
                         type="button"
@@ -742,7 +769,10 @@ export default function SecureLayoutClient({
       <div className="flex flex-1 overflow-hidden">
         <Sidebar />
         {isSidebarOpen && <div className="fixed inset-0 bg-black/30 z-20 lg:hidden" onClick={() => setIsSidebarOpen(false)}></div>}
-        <main className="flex-1 overflow-y-auto p-0">{children}</main>
+        <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+          <SupportModeBanner lang={language} />
+          <main className="flex-1 overflow-y-auto p-0">{children}</main>
+        </div>
       </div>
 
       {/* Brugerens eget adressekort */}

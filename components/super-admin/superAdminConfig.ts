@@ -36,6 +36,8 @@ export type DeleteConfirmState = {
   id: string;
   name: string;
   mode?: 'soft' | 'permanent';
+  clubTeamsCount?: number;
+  clubUsersCount?: number;
 } | null;
 
 export interface GlobalSearchResult {
@@ -176,17 +178,17 @@ export const dtlRolePresets: Record<
 > = {
   [UserRole.DTLOwner]: {
     descriptionDa:
-      'Uindskrænket adgang til hele platformen, kildekode-konfiguration, økonomi, AI-kerne og medarbejderstyring.',
+      'Uindskrænket adgang til hele platformen, kildekode-konfiguration, økonomi, AI-kerne, data-oprydning og medarbejderstyring.',
     descriptionEn:
-      'Unrestricted access to the entire platform, core configuration, finance, AI engine, and staff management.',
+      'Unrestricted access to the entire platform, core configuration, finance, AI engine, data cleanup, and staff management.',
     badgeColor: 'bg-neutral-900 text-orange-500 border border-orange-500/30',
     permissions: FULL_OWNER_PERMISSIONS,
   },
   [UserRole.DTLCEO]: {
     descriptionDa:
-      'Direktionsadgang. Fuld indsigt i økonomi, klubber, brugere og ansatte. Ingen direkte ændring i tekniske API-nøgler.',
+      'Direktionsadgang. Fuld indsigt i økonomi, klubber, brugere og ansatte. Ingen direkte ændring i tekniske API-nøgler eller permanent datasletning som standard.',
     descriptionEn:
-      'Executive access. Full visibility into finance, clubs, users, and staff. No direct changes to technical API keys.',
+      'Executive access. Full visibility into finance, clubs, users, and staff. No direct changes to technical API keys or permanent data deletion by default.',
     badgeColor: 'bg-neutral-900 text-white',
     permissions: {
       canManageClubs: true,
@@ -197,6 +199,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: true,
       canManageDTLStaff: true,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.DTLCFO]: {
@@ -214,13 +217,14 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: false,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.DTLAdmin]: {
     descriptionDa:
-      'Daglig driftschef i DTL. Kan styre klubber, brugere, globalt indhold og oprette nye medarbejdere.',
+      'Daglig driftschef i DTL. Kan styre klubber, brugere, globalt indhold og oprette nye medarbejdere. Permanent sletning gives særskilt.',
     descriptionEn:
-      'Daily DTL operations manager. Can manage clubs, users, global content, and create internal staff.',
+      'Daily DTL operations manager. Can manage clubs, users, global content, and create internal staff. Permanent deletion is granted separately.',
     badgeColor: 'bg-neutral-900 text-white',
     permissions: {
       canManageClubs: true,
@@ -231,6 +235,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: true,
       canImpersonateUsers: true,
       canManageDTLStaff: true,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.Developer]: {
@@ -248,6 +253,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: true,
       canImpersonateUsers: true,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.DTLSales]: {
@@ -265,6 +271,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: false,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.DTLSupport]: {
@@ -282,6 +289,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: true,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.DTLContent]: {
@@ -299,6 +307,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: false,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.Tester]: {
@@ -316,6 +325,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: true,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
   [UserRole.CustomRole]: {
@@ -333,6 +343,7 @@ export const dtlRolePresets: Record<
       canManageAPIGateway: false,
       canImpersonateUsers: false,
       canManageDTLStaff: false,
+      canDeleteDataPermanently: false,
     },
   },
 };
@@ -347,7 +358,7 @@ export const permissionLabels: {
   {
     key: 'canManageClubs',
     labelDa: 'Klub & Licensstyring',
-    subDa: 'Oprette, redigere og lukke klubmiljøer',
+    subDa: 'Oprette, redigere og deaktivere klubmiljøer',
     labelEn: 'Club & License Management',
     subEn: 'Create, edit, and deactivate club environments',
   },
@@ -399,6 +410,13 @@ export const permissionLabels: {
     subDa: 'Kan oprette og ændre rettigheder for DTL-ansatte',
     labelEn: 'HR & DTL Staff Management',
     subEn: 'Create and modify permissions for DTL staff',
+  },
+  {
+    key: 'canDeleteDataPermanently',
+    labelDa: 'Permanent Sletning (Data & Klubber)',
+    subDa: 'Kan slette inaktive klubber, hold og brugere permanent',
+    labelEn: 'Permanent Deletion (Data & Clubs)',
+    subEn: 'Can permanently delete inactive clubs, teams, and users',
   },
 ];
 
@@ -609,6 +627,7 @@ export const EMPTY_DTL_PERMISSIONS: DTLStaffPermissions = {
   canManageAPIGateway: false,
   canImpersonateUsers: false,
   canManageDTLStaff: false,
+  canDeleteDataPermanently: false,
 };
 
 /**
