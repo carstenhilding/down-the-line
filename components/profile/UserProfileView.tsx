@@ -49,12 +49,14 @@ import { getUserTeamIds } from '../super-admin/TeamRosterPanel';
 import BillingAndModulesPanel from '../super-admin/BillingAndModulesPanel';
 
 export type ProfileViewerMode = 'super_admin' | 'club_admin' | 'self';
+export type ProfileSubTab = 'account' | 'football' | 'billing';
 
 interface UserProfileViewProps {
   targetUser: DTLUser;
   lang: string;
   viewerMode: ProfileViewerMode;
   backLabel: string;
+  initialSubTab?: ProfileSubTab;
   clubName?: string;
   availableTeams?: DTLTeam[];
   canEdit?: boolean;
@@ -66,8 +68,6 @@ interface UserProfileViewProps {
   onRestoreUser?: (id: string) => void;
   onFeedback?: (msg: FeedbackMessage | null) => void;
 }
-
-type ProfileSubTab = 'account' | 'football' | 'billing';
 
 const PLAYER_ROLES: UserRole[] = [UserRole.Player, UserRole.ExternalPlayer];
 const CLUB_STAFF_ROLES: UserRole[] = clubUserRoles.filter(
@@ -165,6 +165,7 @@ export default function UserProfileView({
   lang,
   viewerMode,
   backLabel,
+  initialSubTab = 'account',
   clubName,
   availableTeams = [],
   canEdit = true,
@@ -183,7 +184,7 @@ export default function UserProfileView({
   const showBillingTab =
     isStandalone && viewerMode === 'super_admin' && canManageSubscription;
 
-  const [activeTab, setActiveTab] = useState<ProfileSubTab>('account');
+  const [activeTab, setActiveTab] = useState<ProfileSubTab>(initialSubTab);
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isSendingReset, setIsSendingReset] = useState(false);
@@ -202,6 +203,10 @@ export default function UserProfileView({
     setForm(buildFormState(targetUser));
     setSelectedTeamIds(getUserTeamIds(targetUser));
   }, [targetUser]);
+
+  useEffect(() => {
+    setActiveTab(initialSubTab);
+  }, [targetUser.id, initialSubTab]);
 
   useEffect(() => {
     if (!canEdit && isEditing) {

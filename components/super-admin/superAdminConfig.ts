@@ -9,6 +9,7 @@ import {
   DTLModuleAccessMap,
   DTLBillingInfo,
   BillingCurrency,
+  BillingInterval,
   PaymentStatus,
 } from '@/lib/server/data';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
@@ -33,7 +34,7 @@ export const UI_CLASSES = {
 } as const;
 
 // --- TYPER ---
-export type ActiveTab = 'dtl_staff' | 'clubs' | 'users' | 'ai' | 'api';
+export type ActiveTab = 'dtl_staff' | 'clubs' | 'users' | 'finance' | 'ai' | 'api';
 export type StatusFilter = 'all' | 'active' | 'inactive';
 
 export type DeleteConfirmState = {
@@ -597,6 +598,32 @@ export const toDateInputValue = (value: any): string => {
   return `${yyyy}-${mm}-${dd}`;
 };
 
+export const getDaysUntilDate = (dateStr?: string): number | null => {
+  if (!dateStr) return null;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return null;
+  const target = new Date(parts[0], parts[1] - 1, parts[2]);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+};
+
+export const advanceBillingDate = (
+  currentDateStr: string | undefined,
+  interval: BillingInterval
+): string => {
+  const base = currentDateStr && !Number.isNaN(Date.parse(currentDateStr))
+    ? new Date(`${currentDateStr}T00:00:00`)
+    : new Date();
+  const next = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+  if (interval === 'yearly') {
+    next.setFullYear(next.getFullYear() + 1);
+  } else {
+    next.setMonth(next.getMonth() + 1);
+  }
+  return toDateInputValue(next.getTime());
+};
+
 export const calculateCustomerTenure = (
   customerSince?: string,
   fallbackCreatedAt?: any,
@@ -685,7 +712,6 @@ export const calculateBillingSummary = (
   const b = billing || createDefaultBillingInfo();
   const basePrice = Math.max(0, Number(b.basePrice) || 0);
 
-  // Sum af ekstra månedlige tilkøb på moduler, der ikke er inkluderet i pakken
   let monthlyAddonsTotal = 0;
   if (moduleAccess) {
     (Object.keys(moduleAccess) as DTLModuleKey[]).forEach((key) => {
@@ -1026,6 +1052,8 @@ export const canAccessSuperAdminTab = (
       return !!(perms.canManageClubs || perms.canManageUsers || perms.canViewFinances);
     case 'users':
       return !!(perms.canManageUsers || perms.canViewFinances);
+    case 'finance':
+      return !!perms.canViewFinances;
     case 'ai':
       return !!perms.canManageAICenter;
     case 'api':

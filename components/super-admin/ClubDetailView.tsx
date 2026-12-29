@@ -44,6 +44,14 @@ import ClubIntegrationsTab, {
 } from './club-detail/ClubIntegrationsTab';
 import BillingAndModulesPanel from './BillingAndModulesPanel';
 
+export type ClubSubTab =
+  | 'overview'
+  | 'teams'
+  | 'players'
+  | 'staff'
+  | 'integrations'
+  | 'billing';
+
 interface ClubDetailViewProps {
   club: DTLClub;
   teams: DTLTeam[];
@@ -52,6 +60,8 @@ interface ClubDetailViewProps {
   canManageClubs: boolean;
   canManageUsers: boolean;
   canManageSubscription: boolean;
+  initialSubTab?: ClubSubTab;
+  backLabel?: string;
   onBack: () => void;
   onSelectProfileUser: (user: DTLUser) => void;
   onDeleteConfirm: (target: NonNullable<DeleteConfirmState>) => void;
@@ -59,14 +69,6 @@ interface ClubDetailViewProps {
   onFeedback: (msg: FeedbackMessage | null) => void;
   onRefreshData: () => Promise<void>;
 }
-
-type ClubSubTab =
-  | 'overview'
-  | 'teams'
-  | 'players'
-  | 'staff'
-  | 'integrations'
-  | 'billing';
 
 const PLAYER_ROLES: UserRole[] = [UserRole.Player, UserRole.ExternalPlayer];
 
@@ -99,6 +101,8 @@ export default function ClubDetailView({
   canManageClubs,
   canManageUsers,
   canManageSubscription,
+  initialSubTab = 'overview',
+  backLabel,
   onBack,
   onSelectProfileUser,
   onDeleteConfirm,
@@ -124,7 +128,7 @@ export default function ClubDetailView({
   const canEditBilling =
     canManageClubs || canManageSubscription || effectivePermissions.canViewFinances;
 
-  const [activeSubTab, setActiveSubTab] = useState<ClubSubTab>('overview');
+  const [activeSubTab, setActiveSubTab] = useState<ClubSubTab>(initialSubTab);
 
   // Redigeringstilstand for klubprofil & logo
   const [isEditingClub, setIsEditingClub] = useState(false);
@@ -139,6 +143,10 @@ export default function ClubDetailView({
     setRemoveLogo(false);
     setIsEditingClub(false);
   }, [club.id, club.logoUrl]);
+
+  useEffect(() => {
+    setActiveSubTab(initialSubTab);
+  }, [club.id, initialSubTab]);
 
   useEffect(() => {
     if (!canViewBilling && activeSubTab === 'billing') {
@@ -259,7 +267,7 @@ export default function ClubDetailView({
           className="inline-flex items-center gap-1.5 text-[10px] 2xl:text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-orange-600 transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
-          {tx(lang, 'Tilbage til alle klubber', 'Back to all clubs')}
+          {backLabel || tx(lang, 'Tilbage til alle klubber', 'Back to all clubs')}
         </button>
       </div>
 

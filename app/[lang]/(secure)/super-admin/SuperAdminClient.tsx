@@ -7,6 +7,7 @@ import {
   Shield,
   Building2,
   Users,
+  CreditCard,
   Cpu,
   Plug,
   Search,
@@ -26,7 +27,7 @@ import {
 } from '@/lib/server/data';
 import { useUser } from '@/components/UserContext';
 import UserProfileModal from '@/components/UserProfileModal';
-import UserProfileView from '@/components/profile/UserProfileView';
+import UserProfileView, { ProfileSubTab } from '@/components/profile/UserProfileView';
 import { db } from '@/firebase/config';
 import {
   collection,
@@ -60,8 +61,9 @@ import EditStaffPermissionsModal from '@/components/super-admin/EditStaffPermiss
 import GlobalSearchView from '@/components/super-admin/GlobalSearchView';
 import StaffTab from '@/components/super-admin/StaffTab';
 import ClubsTab from '@/components/super-admin/ClubsTab';
-import ClubDetailView from '@/components/super-admin/ClubDetailView';
+import ClubDetailView, { ClubSubTab } from '@/components/super-admin/ClubDetailView';
 import IndividualsTab from '@/components/super-admin/IndividualsTab';
+import FinanceTab from '@/components/super-admin/FinanceTab';
 
 export default function SuperAdminClient({ lang }: { lang: string }) {
   const { user, setUser } = useUser();
@@ -69,7 +71,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   // Navigation & Toolbar
   const [activeTab, setActiveTab] = useState<ActiveTab>('dtl_staff');
   const [selectedClubId, setSelectedClubId] = useState<string | null>(null);
+  const [clubInitialSubTab, setClubInitialSubTab] = useState<ClubSubTab>('overview');
   const [selectedProfilePageUserId, setSelectedProfilePageUserId] = useState<string | null>(null);
+  const [profileInitialSubTab, setProfileInitialSubTab] = useState<ProfileSubTab>('account');
+  const [openedFromFinance, setOpenedFromFinance] = useState(false);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -153,6 +159,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       { id: 'dtl_staff', label: tx(lang, 'DTL Stab', 'DTL Staff'), icon: Shield },
       { id: 'clubs', label: tx(lang, 'Klubber', 'Clubs'), icon: Building2 },
       { id: 'users', label: tx(lang, 'Individuelle', 'Individuals'), icon: Users },
+      { id: 'finance', label: tx(lang, 'Økonomi', 'Finance'), icon: CreditCard },
       { id: 'ai', label: tx(lang, 'AI Center', 'AI Center'), icon: Cpu },
       { id: 'api', label: tx(lang, 'API Gateway', 'API Gateway'), icon: Plug },
     ],
@@ -183,7 +190,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === activeTab)) {
       setActiveTab(visibleTabs[0].id);
       setSelectedClubId(null);
+      setClubInitialSubTab('overview');
       setSelectedProfilePageUserId(null);
+      setProfileInitialSubTab('account');
+      setOpenedFromFinance(false);
       setIsCreatePanelOpen(false);
     }
   }, [visibleTabs, activeTab]);
@@ -191,6 +201,8 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
   useEffect(() => {
     if (selectedClubId && !canAccessClubsTab) {
       setSelectedClubId(null);
+      setClubInitialSubTab('overview');
+      setOpenedFromFinance(false);
     }
   }, [selectedClubId, canAccessClubsTab]);
 
@@ -205,7 +217,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
     if (!canAccessSuperAdminTab(tab, effectivePermissions)) return;
     setActiveTab(tab);
     setSelectedClubId(null);
+    setClubInitialSubTab('overview');
     setSelectedProfilePageUserId(null);
+    setProfileInitialSubTab('account');
+    setOpenedFromFinance(false);
     setIsCreatePanelOpen(false);
     setSearchQuery('');
   };
@@ -222,7 +237,28 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       return;
     }
 
+    setProfileInitialSubTab('account');
+    if (!selectedClubId) {
+      setOpenedFromFinance(false);
+    }
     setSelectedProfilePageUserId(target.id);
+  };
+
+  const handleOpenClubFromFinance = (clubId: string) => {
+    if (!canAccessClubsTab) return;
+    setSelectedProfilePageUserId(null);
+    setProfileInitialSubTab('account');
+    setSelectedClubId(clubId);
+    setClubInitialSubTab('billing');
+    setOpenedFromFinance(true);
+  };
+
+  const handleOpenUserFromFinance = (target: DTLUser) => {
+    setSelectedClubId(null);
+    setClubInitialSubTab('overview');
+    setSelectedProfilePageUserId(target.id);
+    setProfileInitialSubTab('billing');
+    setOpenedFromFinance(true);
   };
 
   const handleSaveStaffEdit = async () => {
@@ -403,12 +439,15 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
         if (selectedClubId === deleteConfirm.id) {
           setSelectedClubId(null);
+          setClubInitialSubTab('overview');
+          setOpenedFromFinance(false);
         }
         if (
           selectedProfilePageUserId &&
           clubUsersToDelete.some((u) => u.id === selectedProfilePageUserId)
         ) {
           setSelectedProfilePageUserId(null);
+          setProfileInitialSubTab('account');
         }
 
         setMessage({
@@ -434,6 +473,8 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
         }
         if (selectedProfilePageUserId === deleteConfirm.id) {
           setSelectedProfilePageUserId(null);
+          setProfileInitialSubTab('account');
+          if (!selectedClubId) setOpenedFromFinance(false);
         }
         setMessage({
           type: 'success',
@@ -683,7 +724,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       if (!canAccessClubsTab) return;
       setActiveTab('clubs');
       setSelectedClubId(item.clubId);
+      setClubInitialSubTab('overview');
       setSelectedProfilePageUserId(null);
+      setProfileInitialSubTab('account');
+      setOpenedFromFinance(false);
       setSearchQuery('');
       return;
     }
@@ -699,11 +743,14 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       if (target.clubId) {
         setActiveTab('clubs');
         setSelectedClubId(target.clubId);
+        setClubInitialSubTab('overview');
       } else {
         setActiveTab('users');
         setSelectedClubId(null);
       }
       setSelectedProfilePageUserId(target.id);
+      setProfileInitialSubTab('account');
+      setOpenedFromFinance(false);
       setSearchQuery('');
     }
   };
@@ -784,16 +831,17 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       ? tx(lang, 'Ny Klub', 'New Club')
       : tx(lang, 'Ny Bruger', 'New User');
 
-  const profilePageBackLabel =
-    selectedClub
-      ? tx(lang, `Tilbage til ${selectedClub.name}`, `Back to ${selectedClub.name}`)
-      : activeProfilePageUser?.clubId && clubNameMap[activeProfilePageUser.clubId]
-      ? tx(
-          lang,
-          `Tilbage til ${clubNameMap[activeProfilePageUser.clubId]}`,
-          `Back to ${clubNameMap[activeProfilePageUser.clubId]}`
-        )
-      : tx(lang, 'Tilbage til Individuelle', 'Back to Individuals');
+  const profilePageBackLabel = selectedClub
+    ? tx(lang, `Tilbage til ${selectedClub.name}`, `Back to ${selectedClub.name}`)
+    : openedFromFinance
+    ? tx(lang, 'Tilbage til Økonomi', 'Back to Finance')
+    : activeProfilePageUser?.clubId && clubNameMap[activeProfilePageUser.clubId]
+    ? tx(
+        lang,
+        `Tilbage til ${clubNameMap[activeProfilePageUser.clubId]}`,
+        `Back to ${clubNameMap[activeProfilePageUser.clubId]}`
+      )
+    : tx(lang, 'Tilbage til Individuelle', 'Back to Individuals');
 
   return (
     <div className="h-full flex flex-col bg-[#F8FAFC] text-neutral-900 relative font-sans">
@@ -1087,7 +1135,10 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                 if (!canAccessClubsTab) return;
                 setActiveTab('clubs');
                 setSelectedClubId(clubId);
+                setClubInitialSubTab('overview');
                 setSelectedProfilePageUserId(null);
+                setProfileInitialSubTab('account');
+                setOpenedFromFinance(false);
                 setSearchQuery('');
               }}
             />
@@ -1097,6 +1148,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
               lang={lang}
               viewerMode="super_admin"
               backLabel={profilePageBackLabel}
+              initialSubTab={profileInitialSubTab}
               clubName={
                 activeProfilePageUser.clubId
                   ? clubNameMap[activeProfilePageUser.clubId] || activeProfilePageUser.clubName
@@ -1112,7 +1164,13 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                 effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
               }
               canDeletePermanently={effectivePermissions.canDeleteDataPermanently}
-              onBack={() => setSelectedProfilePageUserId(null)}
+              onBack={() => {
+                setSelectedProfilePageUserId(null);
+                setProfileInitialSubTab('account');
+                if (!selectedClubId) {
+                  setOpenedFromFinance(false);
+                }
+              }}
               onSaved={() => {
                 fetchAllData();
               }}
@@ -1131,9 +1189,18 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
               canManageSubscription={
                 effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
               }
+              initialSubTab={clubInitialSubTab}
+              backLabel={
+                openedFromFinance
+                  ? tx(lang, 'Tilbage til Økonomi', 'Back to Finance')
+                  : undefined
+              }
               onBack={() => {
                 setSelectedClubId(null);
+                setClubInitialSubTab('overview');
                 setSelectedProfilePageUserId(null);
+                setProfileInitialSubTab('account');
+                setOpenedFromFinance(false);
               }}
               onSelectProfileUser={handleOpenUserProfile}
               onDeleteConfirm={handleOpenDeleteConfirm}
@@ -1171,7 +1238,11 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                     canManageClubs={effectivePermissions.canManageClubs}
                     canDeletePermanently={effectivePermissions.canDeleteDataPermanently}
                     onCloseCreatePanel={() => setIsCreatePanelOpen(false)}
-                    onSelectClub={setSelectedClubId}
+                    onSelectClub={(clubId) => {
+                      setClubInitialSubTab('overview');
+                      setOpenedFromFinance(false);
+                      setSelectedClubId(clubId);
+                    }}
                     onDeleteConfirm={handleOpenDeleteConfirm}
                     onRestoreClub={(id) => handleRestore('club', id)}
                     onFeedback={setMessage}
@@ -1193,6 +1264,22 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
                     onSelectProfileUser={handleOpenUserProfile}
                     onDeleteConfirm={handleOpenDeleteConfirm}
                     onRestoreUser={(id) => handleRestore('user', id)}
+                    onFeedback={setMessage}
+                    onRefreshData={fetchAllData}
+                  />
+                )}
+
+              {activeTab === 'finance' &&
+                canAccessSuperAdminTab('finance', effectivePermissions) && (
+                  <FinanceTab
+                    lang={lang}
+                    clubs={filteredClubs}
+                    standaloneUsers={standaloneUsers}
+                    canEditBilling={
+                      effectivePermissions.canManageClubs || effectivePermissions.canViewFinances
+                    }
+                    onOpenClubBilling={handleOpenClubFromFinance}
+                    onOpenUserBilling={handleOpenUserFromFinance}
                     onFeedback={setMessage}
                     onRefreshData={fetchAllData}
                   />
