@@ -351,12 +351,12 @@ export default function PricingCatalogPanel({
                 {tx(lang, 'Pakke', 'Plan')}
               </th>
               <th
-                className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider w-48`}
+                className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider w-48 min-w-[12rem]`}
               >
                 {tx(lang, 'Månedspris', 'Monthly Price')} ({form.currency})
               </th>
               <th
-                className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider w-48`}
+                className={`${GLOBAL_SPACING.cell} text-left text-[9px] font-bold text-neutral-500 uppercase tracking-wider w-48 min-w-[12rem]`}
               >
                 {tx(lang, 'Årspris', 'Yearly Price')} ({form.currency})
               </th>
@@ -404,9 +404,13 @@ export default function PricingCatalogPanel({
                     </div>
                   </td>
 
-                  <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap align-top`}>
+                  <td
+                    className={`${GLOBAL_SPACING.cell} align-top ${
+                      isEditing && canEdit ? '' : 'whitespace-nowrap'
+                    }`}
+                  >
                     {isEditing && canEdit ? (
-                      <div className="space-y-1.5">
+                      <div className="flex flex-col gap-1.5 w-full">
                         <input
                           type="number"
                           min={0}
@@ -447,9 +451,13 @@ export default function PricingCatalogPanel({
                     )}
                   </td>
 
-                  <td className={`${GLOBAL_SPACING.cell} whitespace-nowrap align-top`}>
-                    {isEditing && canEdit ? (
-                      <div className="space-y-1.5">
+                  <td
+                 className={`${GLOBAL_SPACING.cell} align-top ${
+                   isEditing && canEdit ? '' : 'whitespace-nowrap'
+                 }`}
+               >
+                 {isEditing && canEdit ? (
+                   <div className="flex flex-col gap-1.5 w-full">
                         <input
                           type="number"
                           min={0}
