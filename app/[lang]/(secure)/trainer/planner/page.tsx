@@ -2,7 +2,8 @@
 import React from 'react';
 import { notFound } from 'next/navigation';
 import { fetchSecureTranslations } from '@/i18n/getSecurePageTranslations';
-import { fetchUserAccessLevel, fetchSessionPlannerData, UserRole } from '@/lib/server/data';
+import { fetchSessionPlannerData, UserRole } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 import validateLang from '@/lib/lang';
 import SessionPlannerClient from './SessionPlannerClient';
 

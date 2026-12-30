@@ -31,10 +31,11 @@ const DTL_FINANCE_DEFAULT_ROLES = [
 async function canCallerCreateCheckout(
   uid: string,
   email: string,
+  emailVerified: boolean,
   entityType: 'club' | 'user',
   entityId: string
 ): Promise<boolean> {
-  if (email.toLowerCase() === 'carstenhilding@gmail.com') {
+  if (emailVerified && email.toLowerCase() === 'carstenhilding@gmail.com') {
     return true;
   }
 
@@ -52,10 +53,8 @@ async function canCallerCreateCheckout(
   if (data.isOwner === true || data.role === 'dtl_owner') return true;
 
   const custom = data.customPermissions as Record<string, boolean> | undefined;
-  if (custom && typeof custom === 'object') {
-    if (custom.canViewFinances === true || custom.canManageClubs === true) {
-      return true;
-    }
+  if (custom && typeof custom.canViewFinances === 'boolean') {
+    return custom.canViewFinances;
   }
 
   return DTL_FINANCE_DEFAULT_ROLES.includes(String(data.role || ''));
@@ -77,7 +76,13 @@ const idToken =
       );
     }
 
-    const decoded = await getAdminAuth().verifyIdToken(idToken);
+    const decoded = await getAdminAuth().verifyIdToken(idToken).catch(() => null);
+    if (!decoded) {
+      return NextResponse.json(
+        { error: 'Ugyldigt eller udløbet login-token.' },
+        { status: 401 }
+      );
+    }
     const body = (await request.json()) as Partial<CheckoutRequestBody>;
 
     const entityType = body.entityType;
@@ -94,6 +99,7 @@ const idToken =
     const allowed = await canCallerCreateCheckout(
       decoded.uid,
       decoded.email || '',
+      decoded.email_verified === true,
       entityType,
       entityId
     );

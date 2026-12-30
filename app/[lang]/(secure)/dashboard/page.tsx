@@ -5,7 +5,8 @@ import { fetchSecureTranslations } from '@/i18n/getSecurePageTranslations';
 import { Language } from '@/components/LanguageContext';
 import validateLang from '@/lib/lang';
 import DashboardClient from './DashboardClient';
-import { fetchUserAccessLevel, UserRole, SubscriptionLevel } from '@/lib/server/data';
+import { UserRole, SubscriptionLevel } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 
  interface DashboardPageProps {
    params: Promise<{ lang: string }>;

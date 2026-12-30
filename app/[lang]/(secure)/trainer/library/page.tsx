@@ -2,7 +2,8 @@
 import React from 'react';
 import { notFound } from 'next/navigation';
 import { fetchSecureTranslations } from '@/i18n/getSecurePageTranslations';
-import { fetchUserAccessLevel, UserRole } from '@/lib/server/data';
+import { UserRole } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 import validateLang from '@/lib/lang';
 import LibraryClient from './LibraryClient';
 

@@ -2,7 +2,8 @@
 
 import { notFound } from 'next/navigation';
 import { fetchSecureTranslations } from '@/i18n/getSecurePageTranslations';
-import { fetchUserAccessLevel, UserRole } from '@/lib/server/data';
+import { UserRole } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 import SecureLayoutClient from '@/components/SecureLayoutClient'; // Sørg for stien er korrekt
 import { Language } from '@/components/LanguageContext';
 import validateLang from '@/lib/lang';

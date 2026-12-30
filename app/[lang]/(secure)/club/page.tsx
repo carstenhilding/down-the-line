@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import validateLang from '@/lib/lang';
-import { fetchUserAccessLevel } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 import { fetchSecureTranslations } from '@/i18n/getSecurePageTranslations';
 import ClubAdminClient from './ClubAdminClient';
 

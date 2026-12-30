@@ -8,7 +8,8 @@ import TrainerClient from './TrainerClient';
 import { Language } from '@/components/LanguageContext';
 import validateLang from '@/lib/lang';
 // Importerer datalaget
-import { fetchUserAccessLevel, UserRole, SubscriptionLevel } from '@/lib/server/data';
+import { UserRole, SubscriptionLevel } from '@/lib/server/data';
+import { fetchUserAccessLevel } from '@/lib/server/userAccess';
 
 interface TrainerPageServerProps {
  params: Promise<{ lang: string }>;
