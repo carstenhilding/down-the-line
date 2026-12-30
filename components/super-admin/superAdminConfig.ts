@@ -606,18 +606,26 @@ export const PRICING_SETTINGS_DOC_PATH = ['settings', 'pricing'] as const;
 export const createDefaultPricingCatalog = (): DTLPricingCatalog => {
   const plans: DTLPricingCatalog['plans'] = {};
   subscriptionLevels.forEach((level) => {
-    plans[level] = { monthly: 0, yearly: 0 };
+    plans[level] = {
+      monthly: 0,
+      yearly: 0,
+      stripeMonthlyPriceId: '',
+      stripeYearlyPriceId: '',
+    };
   });
 
   const moduleAddonsMonthly: DTLPricingCatalog['moduleAddonsMonthly'] = {};
+  const moduleAddonStripePriceIds: DTLPricingCatalog['moduleAddonStripePriceIds'] = {};
   DTL_MODULES_CATALOG.forEach((mod) => {
     moduleAddonsMonthly[mod.key] = 0;
+    moduleAddonStripePriceIds[mod.key] = '';
   });
 
   return {
     currency: 'DKK',
     plans,
     moduleAddonsMonthly,
+    moduleAddonStripePriceIds,
   };
 };
 
@@ -637,12 +645,23 @@ export const fetchPricingCatalog = async (): Promise<DTLPricingCatalog> => {
         mergedPlans[level] = {
           monthly: Math.max(0, Number(existing.monthly) || 0),
           yearly: Math.max(0, Number(existing.yearly) || 0),
+          stripeMonthlyPriceId:
+            typeof existing.stripeMonthlyPriceId === 'string'
+              ? existing.stripeMonthlyPriceId.trim()
+              : '',
+          stripeYearlyPriceId:
+            typeof existing.stripeYearlyPriceId === 'string'
+              ? existing.stripeYearlyPriceId.trim()
+              : '',
         };
       }
     });
 
     const mergedAddons: DTLPricingCatalog['moduleAddonsMonthly'] = {
       ...defaults.moduleAddonsMonthly,
+    };
+    const mergedAddonStripeIds: DTLPricingCatalog['moduleAddonStripePriceIds'] = {
+      ...defaults.moduleAddonStripePriceIds,
     };
     DTL_MODULES_CATALOG.forEach((mod) => {
       if (
@@ -654,12 +673,21 @@ export const fetchPricingCatalog = async (): Promise<DTLPricingCatalog> => {
           Number(data.moduleAddonsMonthly[mod.key]) || 0
         );
       }
+      if (
+        data.moduleAddonStripePriceIds &&
+        typeof data.moduleAddonStripePriceIds[mod.key] === 'string'
+      ) {
+        mergedAddonStripeIds[mod.key] = (
+          data.moduleAddonStripePriceIds[mod.key] || ''
+        ).trim();
+      }
     });
 
     return {
       currency: data.currency || 'DKK',
       plans: mergedPlans,
       moduleAddonsMonthly: mergedAddons,
+      moduleAddonStripePriceIds: mergedAddonStripeIds,
       updatedAt: data.updatedAt,
       updatedByName: data.updatedByName,
     };
@@ -679,15 +707,21 @@ export const savePricingCatalog = async (
     cleanPlans[level] = {
       monthly: Math.max(0, Number(entry?.monthly) || 0),
       yearly: Math.max(0, Number(entry?.yearly) || 0),
+      stripeMonthlyPriceId: (entry?.stripeMonthlyPriceId || '').trim(),
+      stripeYearlyPriceId: (entry?.stripeYearlyPriceId || '').trim(),
     };
   });
 
   const cleanAddons: DTLPricingCatalog['moduleAddonsMonthly'] = {};
+  const cleanAddonStripeIds: DTLPricingCatalog['moduleAddonStripePriceIds'] = {};
   DTL_MODULES_CATALOG.forEach((mod) => {
     cleanAddons[mod.key] = Math.max(
       0,
       Number(catalog.moduleAddonsMonthly?.[mod.key]) || 0
     );
+    cleanAddonStripeIds[mod.key] = (
+      catalog.moduleAddonStripePriceIds?.[mod.key] || ''
+    ).trim();
   });
 
   await setDoc(
@@ -696,6 +730,7 @@ export const savePricingCatalog = async (
       currency: catalog.currency || 'DKK',
       plans: cleanPlans,
       moduleAddonsMonthly: cleanAddons,
+      moduleAddonStripePriceIds: cleanAddonStripeIds,
       updatedAt: serverTimestamp(),
       updatedByName: performedBy?.name || performedBy?.email || 'Super Admin',
     },

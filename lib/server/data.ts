@@ -43,6 +43,7 @@ export interface DTLPaymentRecord {
   status: 'paid' | 'pending' | 'overdue';
   description: string;
   invoiceNumber?: string;
+  stripeInvoiceId?: string; // Bruges mod dubletter ved Stripe-webhooks
 }
 
 export interface DTLBillingInfo {
@@ -80,12 +81,15 @@ export interface DTLBillingInfo {
 export interface DTLPlanPriceEntry {
   monthly: number;
   yearly: number;
+  stripeMonthlyPriceId?: string; // Valgfrit Stripe Price ID (price_...)
+  stripeYearlyPriceId?: string;  // Valgfrit Stripe Price ID (price_...)
 }
 
 export interface DTLPricingCatalog {
   currency: BillingCurrency;
   plans: Partial<Record<SubscriptionLevel, DTLPlanPriceEntry>>;
   moduleAddonsMonthly: Partial<Record<DTLModuleKey, number>>;
+  moduleAddonStripePriceIds?: Partial<Record<DTLModuleKey, string>>; // Valgfrie Stripe Price ID'er pr. modul-tilkøb
   updatedAt?: any;
   updatedByName?: string;
 }
@@ -164,7 +168,7 @@ export enum UserRole {
 
 // Granulære rettigheder for DTL-ansatte i Super Admin
 export interface DTLStaffPermissions {
-  canManageClubs: boolean;         // Oprette, redigere og slette klubber
+  canManageClubs: boolean;         // Oprette, redigere og deaktivere klubber
   canManageUsers: boolean;         // Håndtere brugere og hold (Support)
   canViewFinances: boolean;        // Se MRR, fakturaer, abonnementer og kuponer
   canManageGlobalLibrary: boolean; // Oprette/redigere officielle DTL Master-øvelser

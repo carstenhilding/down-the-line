@@ -16,6 +16,7 @@ import {
   Trash2,
   Check,
   RotateCcw,
+  ExternalLink,
 } from 'lucide-react';
 import {
   SubscriptionLevel,
@@ -31,7 +32,7 @@ import {
   DiscountType,
 } from '@/lib/server/data';
 import { useUser } from '@/components/UserContext';
-import { db } from '@/firebase/config';
+import { auth, db } from '@/firebase/config';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import {
   GLOBAL_SPACING,
@@ -140,6 +141,7 @@ export default function BillingAndModulesPanel({
 
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [stripeAction, setStripeAction] = useState<'checkout' | 'portal' | null>(null);
 
   const [pricingCatalog, setPricingCatalog] = useState<DTLPricingCatalog>(() =>
     createDefaultPricingCatalog()
@@ -211,6 +213,80 @@ export default function BillingAndModulesPanel({
       ? Math.max(0, Number(planEntry.yearly) || 0)
       : Math.max(0, Number(planEntry.monthly) || 0);
   }, [pricingCatalog, subscriptionLevel, billingForm.billingInterval]);
+
+  const handleStripeSession = async (endpoint: 'checkout' | 'portal') => {
+    if (!canEdit || stripeAction) return;
+    setStripeAction(endpoint);
+    onFeedback?.(null);
+
+    try {
+      const fbUser = auth.currentUser;
+      if (!fbUser) {
+        onFeedback?.({
+          type: 'error',
+          text: tx(
+            lang,
+            'Du skal være logget ind med Firebase Auth for at bruge Stripe-handlinger.',
+            'You must be signed in with Firebase Auth to use Stripe actions.'
+          ),
+        });
+        return;
+      }
+
+      const idToken = await fbUser.getIdToken();
+      const res = await fetch(`/api/stripe/${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-firebase-token': idToken,
+        },
+        body: JSON.stringify({
+          entityType,
+          entityId,
+          lang,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data?.url) {
+        throw new Error(
+          data?.error ||
+            tx(
+              lang,
+              'Kunne ikke oprette Stripe-session.',
+              'Could not create Stripe session.'
+            )
+        );
+      }
+
+      window.open(data.url, '_blank', 'noopener,noreferrer');
+      onFeedback?.({
+        type: 'success',
+        text:
+          endpoint === 'checkout'
+            ? tx(
+                lang,
+                'Stripe Checkout blev åbnet i et nyt faneblad.',
+                'Stripe Checkout opened in a new tab.'
+              )
+            : tx(
+                lang,
+                'Stripe Customer Portal blev åbnet i et nyt faneblad.',
+                'Stripe Customer Portal opened in a new tab.'
+              ),
+      });
+      await onRefreshData?.();
+    } catch (error: any) {
+      onFeedback?.({
+        type: 'error',
+        text:
+          error?.message ||
+          tx(lang, 'Stripe-handlingen fejlede.', 'Stripe action failed.'),
+      });
+    } finally {
+      setStripeAction(null);
+    }
+  };
 
   const handleCancelEdit = () => {
     setIsEditing(false);
@@ -606,7 +682,9 @@ export default function BillingAndModulesPanel({
         ),
         details: [
           record.date,
-          record.invoiceNumber ? `${tx(lang, 'Faktura', 'Invoice')}: ${record.invoiceNumber}` : null,
+          record.invoiceNumber
+            ? `${tx(lang, 'Faktura', 'Invoice')}: ${record.invoiceNumber}`
+            : null,
           record.description || null,
         ]
           .filter(Boolean)
@@ -821,7 +899,10 @@ export default function BillingAndModulesPanel({
               ? formatCurrency(0, billingForm.currency, lang)
               : `${formatCurrency(summary.netPeriodPrice, billingForm.currency, lang)}`}
             <span className="text-[10px] font-bold text-neutral-500 ml-1">
-              / {billingForm.billingInterval === 'yearly' ? tx(lang, 'år', 'yr') : tx(lang, 'md.', 'mo')}
+              /{' '}
+              {billingForm.billingInterval === 'yearly'
+                ? tx(lang, 'år', 'yr')
+                : tx(lang, 'md.', 'mo')}
             </span>
           </div>
           <p className="text-[11px] text-neutral-500 mt-1.5">
@@ -894,6 +975,39 @@ export default function BillingAndModulesPanel({
 
             {canEdit && (
               <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                {!isEditing && billingForm.arrangement === 'paid' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleStripeSession('checkout')}
+                      disabled={stripeAction !== null}
+                      className="h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-900 bg-white hover:bg-neutral-100 text-neutral-900 text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-orange-500" />
+                      <span>
+                        {stripeAction === 'checkout'
+                          ? tx(lang, 'Åbner...', 'Opening...')
+                          : tx(lang, 'Stripe Checkout', 'Stripe Checkout')}
+                      </span>
+                    </button>
+                    {billingForm.stripeCustomerId && (
+                      <button
+                        type="button"
+                        onClick={() => handleStripeSession('portal')}
+                        disabled={stripeAction !== null}
+                        className="h-8 inline-flex items-center gap-1.5 px-3 rounded-md border border-neutral-200 bg-white hover:border-neutral-900 text-neutral-700 text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-neutral-500" />
+                        <span>
+                          {stripeAction === 'portal'
+                            ? tx(lang, 'Åbner...', 'Opening...')
+                            : tx(lang, 'Stripe Portal', 'Stripe Portal')}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+
                 {isEditing &&
                   billingForm.arrangement === 'paid' &&
                   currentListPrice > 0 && (
