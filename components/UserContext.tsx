@@ -13,6 +13,7 @@ import React, {
 } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
+  addDoc,
   collection,
   doc,
   getDoc,
@@ -313,6 +314,37 @@ export function UserProvider({
     }));
   }, []);
 
+  const logSupportEvent = useCallback(
+    (payload: {
+      action:
+        | 'session_started'
+        | 'privacy_shield_disabled'
+        | 'privacy_shield_enabled'
+        | 'session_ended';
+      clubId: string;
+      clubName: string;
+      privacyShieldEnabled: boolean;
+      durationSeconds?: number;
+    }) => {
+      if (!isAuthorizedDtlUser(baseUser)) return;
+      addDoc(collection(db, 'supportAuditLogs'), {
+        action: payload.action,
+        clubId: payload.clubId,
+        clubName: payload.clubName,
+        privacyShieldEnabled: payload.privacyShieldEnabled,
+        durationSeconds:
+          typeof payload.durationSeconds === 'number' ? payload.durationSeconds : null,
+        performedByUserId: baseUser.id || null,
+        performedByName: baseUser.name || baseUser.email || '',
+        performedByRole: baseUser.role || null,
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        console.warn('Kunne ikke gemme supportAuditLogs:', err);
+      });
+    },
+    [baseUser]
+  );
+
   const startClubSupportSession = useCallback(
     (club: { id: string; name: string; subscriptionLevel: SubscriptionLevel }) => {
       if (!isAuthorizedDtlUser(baseUser)) return;
@@ -327,30 +359,54 @@ export function UserProvider({
       if (typeof window !== 'undefined') {
         sessionStorage.setItem(SUPPORT_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
       }
+      logSupportEvent({
+        action: 'session_started',
+        clubId: club.id,
+        clubName: club.name,
+        privacyShieldEnabled: true,
+      });
     },
-    [baseUser]
+    [baseUser, logSupportEvent]
   );
 
   const togglePrivacyShield = useCallback(() => {
-    setSupportSession((prev) => {
-      if (!prev) return null;
-      const updated: SupportSessionState = {
-        ...prev,
-        privacyShieldEnabled: !prev.privacyShieldEnabled,
-      };
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem(SUPPORT_SESSION_STORAGE_KEY, JSON.stringify(updated));
-      }
-      return updated;
+    if (!supportSession) return;
+    const nextEnabled = !supportSession.privacyShieldEnabled;
+    const updated: SupportSessionState = {
+      ...supportSession,
+      privacyShieldEnabled: nextEnabled,
+    };
+    setSupportSession(updated);
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(SUPPORT_SESSION_STORAGE_KEY, JSON.stringify(updated));
+    }
+    logSupportEvent({
+      action: nextEnabled ? 'privacy_shield_enabled' : 'privacy_shield_disabled',
+      clubId: updated.clubId,
+      clubName: updated.clubName,
+      privacyShieldEnabled: nextEnabled,
     });
-  }, []);
+  }, [supportSession, logSupportEvent]);
 
   const exitSupportSession = useCallback(() => {
+    if (supportSession) {
+      const durationSeconds = Math.max(
+        0,
+        Math.round((Date.now() - supportSession.startedAt) / 1000)
+      );
+      logSupportEvent({
+        action: 'session_ended',
+        clubId: supportSession.clubId,
+        clubName: supportSession.clubName,
+        privacyShieldEnabled: supportSession.privacyShieldEnabled,
+        durationSeconds,
+      });
+    }
     setSupportSession(null);
     if (typeof window !== 'undefined') {
       sessionStorage.removeItem(SUPPORT_SESSION_STORAGE_KEY);
     }
-  }, []);
+  }, [supportSession, logSupportEvent]);
 
   // Når Support-visning er aktiv, agerer brugeren som Klub-Admin for den valgte klub
   const effectiveUser = useMemo<DTLUser>(() => {

@@ -349,6 +349,22 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    match /deletionLogs/{logId} {
+      // Kun DTL-stab med stab-, bruger- eller klubrettighed (inkl. Ejer) kan læse sletningsloggen
+      // Historikken er uforanderlig: poster kan kun oprettes, ikke ændres eller slettes
+      allow read: if hasDtlPerm('canManageDTLStaff') || hasDtlPerm('canManageUsers') || hasDtlPerm('canManageClubs');
+      allow create: if hasDtlPerm('canManageDTLStaff') || hasDtlPerm('canManageUsers') || hasDtlPerm('canManageClubs');
+      allow update, delete: if false;
+    }
+
+    match /supportAuditLogs/{logId} {
+   // Kun DTL-stab med relevante rettigheder (inkl. Ejer) kan læse support-loggen
+   // Historikken er uforanderlig: poster kan kun oprettes, ikke ændres eller slettes
+   allow read: if hasDtlPerm('canManageDTLStaff') || hasDtlPerm('canManageUsers') || hasDtlPerm('canManageClubs') || hasDtlPerm('canImpersonateUsers');
+   allow create: if hasDtlPerm('canImpersonateUsers');
+   allow update, delete: if false;
+ }
+
     // =========================================================================
     // 7. STANDARDLÅS: ALT ANDET AFVISES
     // =========================================================================

@@ -29,6 +29,7 @@ import { useUser } from '@/components/UserContext';
 import UserProfileModal from '@/components/UserProfileModal';
 import UserProfileView, { ProfileSubTab } from '@/components/profile/UserProfileView';
 import { db } from '@/firebase/config';
+import { getAuth } from 'firebase/auth';
 import {
   collection,
   getDocs,
@@ -386,6 +387,62 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       }
     }
 
+    // Hjælper der sletter brugerens login-konto (Firebase Auth) + Firestore-dokument på serveren
+    const deleteUsersOnServer = async (
+      userIds: string[],
+      options: {
+        clubId?: string;
+        deleteFirestoreDocs?: boolean;
+        logIndividualDeletions?: boolean;
+      } = {}
+    ) => {
+      const currentUser = getAuth().currentUser;
+      const idToken = currentUser ? await currentUser.getIdToken() : null;
+      if (!idToken) {
+        throw new Error(
+          tx(
+            lang,
+            'Kunne ikke verificere dit login. Prøv at logge ind igen.',
+            'Could not verify your login. Please sign in again.'
+          )
+        );
+      }
+
+      const res = await fetch('/api/admin/delete-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-firebase-token': idToken,
+        },
+        body: JSON.stringify({
+          userIds,
+          lang,
+          clubId: options.clubId,
+          deleteFirestoreDocs: options.deleteFirestoreDocs ?? true,
+          logIndividualDeletions: options.logIndividualDeletions ?? true,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          data.error ||
+            tx(
+              lang,
+              'Kunne ikke slette brugerkontoen på serveren.',
+              'Could not delete the user account on the server.'
+            )
+        );
+      }
+
+      return data as {
+        ok: boolean;
+        firestoreDeletedCount?: number;
+        authDeletedCount?: number;
+        authNotFoundCount?: number;
+      };
+    };
+
     setIsDeleting(true);
     try {
       if (isPermanent && deleteConfirm.type === 'club') {
@@ -408,10 +465,24 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           (u) => u.clubId === deleteConfirm.id && !isProtectedClubUser(u)
         );
 
+        // 1. Slet først klubbens brugere (både Firebase Auth og Firestore) via server-API
+        let authDeletedCount = 0;
+        if (clubUsersToDelete.length > 0) {
+          const authResult = await deleteUsersOnServer(
+            clubUsersToDelete.map((u) => u.id),
+            {
+              clubId: deleteConfirm.id,
+              deleteFirestoreDocs: true,
+              logIndividualDeletions: false,
+            }
+          );
+          authDeletedCount = authResult.authDeletedCount || 0;
+        }
+
+        // 2. Slet derefter selve klubben og klubbens hold i Firestore
         const refsToDelete = [
           doc(db, 'clubs', deleteConfirm.id),
           ...clubTeamsToDelete.map((t) => doc(db, 'teams', t.id)),
-          ...clubUsersToDelete.map((u) => doc(db, 'users', u.id)),
         ];
 
         const CHUNK_SIZE = 450;
@@ -428,6 +499,7 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
             entityName: deleteConfirm.name,
             teamsDeleted: clubTeamsToDelete.length,
             usersDeleted: clubUsersToDelete.length,
+            authUsersDeleted: authDeletedCount,
             deletedByUserId: user?.id || null,
             deletedByName: user?.name || '',
             deletedByRole: user?.role || null,
@@ -454,8 +526,36 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
           type: 'success',
           text: tx(
             lang,
-            `Klubben "${deleteConfirm.name}" blev slettet permanent (${clubTeamsToDelete.length} hold og ${clubUsersToDelete.length} brugere fjernet).`,
-            `Club "${deleteConfirm.name}" was permanently deleted (${clubTeamsToDelete.length} teams and ${clubUsersToDelete.length} users removed).`
+            `Klubben "${deleteConfirm.name}" blev slettet permanent (${clubTeamsToDelete.length} hold og ${clubUsersToDelete.length} brugere inkl. login-konti fjernet).`,
+            `Club "${deleteConfirm.name}" was permanently deleted (${clubTeamsToDelete.length} teams and ${clubUsersToDelete.length} users including login accounts removed).`
+          ),
+        });
+
+        setDeleteConfirm(null);
+        await fetchAllData();
+        return;
+      }
+
+      if (isPermanent && deleteConfirm.type === 'user') {
+        await deleteUsersOnServer([deleteConfirm.id], {
+          deleteFirestoreDocs: true,
+          logIndividualDeletions: true,
+        });
+
+        if (selectedStaffModalUser?.id === deleteConfirm.id) {
+          setSelectedStaffModalUser(null);
+        }
+        if (selectedProfilePageUserId === deleteConfirm.id) {
+          setSelectedProfilePageUserId(null);
+          setProfileInitialSubTab('account');
+          if (!selectedClubId) setOpenedFromFinance(false);
+        }
+        setMessage({
+          type: 'success',
+          text: tx(
+            lang,
+            `"${deleteConfirm.name}" blev slettet permanent (inkl. login-konto).`,
+            `"${deleteConfirm.name}" was permanently deleted (including login account).`
           ),
         });
 
@@ -468,14 +568,6 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
 
       if (isPermanent) {
         await deleteDoc(docRef);
-        if (selectedStaffModalUser?.id === deleteConfirm.id) {
-          setSelectedStaffModalUser(null);
-        }
-        if (selectedProfilePageUserId === deleteConfirm.id) {
-          setSelectedProfilePageUserId(null);
-          setProfileInitialSubTab('account');
-          if (!selectedClubId) setOpenedFromFinance(false);
-        }
         setMessage({
           type: 'success',
           text: tx(
@@ -500,11 +592,14 @@ export default function SuperAdminClient({ lang }: { lang: string }) {
       await fetchAllData();
     } catch (error) {
       console.error('Error deleting/deactivating item:', error);
+      const customMessage = error instanceof Error && error.message ? error.message : null;
       setMessage({
         type: 'error',
-        text: isPermanent
-          ? tx(lang, 'Kunne ikke slette elementet permanent.', 'Could not permanently delete item.')
-          : tx(lang, 'Kunne ikke deaktivere elementet.', 'Could not deactivate item.'),
+        text:
+          customMessage ||
+          (isPermanent
+            ? tx(lang, 'Kunne ikke slette elementet permanent.', 'Could not permanently delete item.')
+            : tx(lang, 'Kunne ikke deaktivere elementet.', 'Could not deactivate item.')),
       });
     } finally {
       setIsDeleting(false);

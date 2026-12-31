@@ -12,6 +12,11 @@ interface PortalRequestBody {
   lang?: string;
 }
 
+interface CallerAccess {
+  allowed: boolean;
+  isDtlStaff: boolean;
+}
+
 const DTL_FINANCE_DEFAULT_ROLES = [
   'dtl_owner',
   'dtl_ceo',
@@ -20,50 +25,85 @@ const DTL_FINANCE_DEFAULT_ROLES = [
   'dtl_sales',
 ];
 
-async function canCallerOpenPortal(
+const msg = (lang: 'da' | 'en', da: string, en: string) =>
+  lang === 'en' ? en : da;
+
+async function getCallerAccess(
   uid: string,
   email: string,
   emailVerified: boolean,
   entityType: 'club' | 'user',
   entityId: string
-): Promise<boolean> {
+): Promise<CallerAccess> {
   if (emailVerified && email.toLowerCase() === 'carstenhilding@gmail.com') {
-    return true;
-  }
-
-  // En individuel bruger må altid åbne sin egen betalingsportal
-  if (entityType === 'user' && uid === entityId) {
-    return true;
+    return { allowed: true, isDtlStaff: true };
   }
 
   const db = getAdminDb();
   const callerSnap = await db.collection('users').doc(uid).get();
-  if (!callerSnap.exists) return false;
+  const data = callerSnap.exists ? callerSnap.data() || {} : {};
 
-  const data = callerSnap.data() || {};
-  if (data.isActive === false) return false;
-  if (data.isOwner === true || data.role === 'dtl_owner') return true;
-
-  const custom = data.customPermissions as Record<string, boolean> | undefined;
-  if (custom && typeof custom.canViewFinances === 'boolean') {
-    return custom.canViewFinances;
+  if (callerSnap.exists && data.isActive === false) {
+    return { allowed: false, isDtlStaff: false };
   }
 
-  return DTL_FINANCE_DEFAULT_ROLES.includes(String(data.role || ''));
+  const role = String(data.role || '');
+  const isOwnerDoc = data.isOwner === true || role === 'dtl_owner';
+  if (isOwnerDoc) {
+    return { allowed: true, isDtlStaff: true };
+  }
+
+  const custom = data.customPermissions as Record<string, boolean> | undefined;
+  const hasDtlFinancePerm =
+    custom && typeof custom.canViewFinances === 'boolean'
+      ? custom.canViewFinances
+      : DTL_FINANCE_DEFAULT_ROLES.includes(role);
+
+  if (callerSnap.exists && hasDtlFinancePerm) {
+    return { allowed: true, isDtlStaff: true };
+  }
+
+  // En individuel bruger må altid åbne sin egen betalingsportal
+  if (entityType === 'user' && uid === entityId) {
+    return { allowed: true, isDtlStaff: false };
+  }
+
+  // En Klubejer / Klub-Admin må åbne portalen for sin egen klub
+  if (
+    callerSnap.exists &&
+    entityType === 'club' &&
+    String(data.clubId || '') === entityId &&
+    (role === 'club_owner' || role === 'club_admin')
+  ) {
+    return { allowed: true, isDtlStaff: false };
+  }
+
+  return { allowed: false, isDtlStaff: false };
 }
 
 export async function POST(request: Request) {
+  let lang: 'da' | 'en' = 'da';
+
   try {
+    const body = (await request.json().catch(() => ({}))) as Partial<PortalRequestBody>;
+    lang = body.lang === 'en' ? 'en' : 'da';
+
     const authHeader = request.headers.get('authorization') || '';
-const bearerToken = authHeader.startsWith('Bearer ')
-  ? authHeader.slice(7).trim()
-  : '';
-const idToken =
-  (request.headers.get('x-firebase-token') || '').trim() || bearerToken;
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const idToken =
+      (request.headers.get('x-firebase-token') || '').trim() || bearerToken;
 
     if (!idToken) {
       return NextResponse.json(
-        { error: 'Manglende login-token (Authorization header).' },
+        {
+          error: msg(
+            lang,
+            'Manglende login-token (Authorization header).',
+            'Missing login token (Authorization header).'
+          ),
+        },
         { status: 401 }
       );
     }
@@ -71,33 +111,49 @@ const idToken =
     const decoded = await getAdminAuth().verifyIdToken(idToken).catch(() => null);
     if (!decoded) {
       return NextResponse.json(
-        { error: 'Ugyldigt eller udløbet login-token.' },
+        {
+          error: msg(
+            lang,
+            'Ugyldigt eller udløbet login-token.',
+            'Invalid or expired login token.'
+          ),
+        },
         { status: 401 }
       );
     }
-    const body = (await request.json()) as Partial<PortalRequestBody>;
 
     const entityType = body.entityType;
     const entityId = (body.entityId || '').trim();
-    const lang = body.lang === 'en' ? 'en' : 'da';
 
     if ((entityType !== 'club' && entityType !== 'user') || !entityId) {
       return NextResponse.json(
-        { error: 'Ugyldig entityType eller entityId.' },
+        {
+          error: msg(
+            lang,
+            'Ugyldig entityType eller entityId.',
+            'Invalid entityType or entityId.'
+          ),
+        },
         { status: 400 }
       );
     }
 
-    const allowed = await canCallerOpenPortal(
+    const access = await getCallerAccess(
       decoded.uid,
       decoded.email || '',
       decoded.email_verified === true,
       entityType,
       entityId
     );
-    if (!allowed) {
+    if (!access.allowed) {
       return NextResponse.json(
-        { error: 'Du har ikke rettighed til at åbne Stripe-portalen for denne konto.' },
+        {
+          error: msg(
+            lang,
+            'Du har ikke rettighed til at åbne Stripe-portalen for denne konto.',
+            'You do not have permission to open the Stripe portal for this account.'
+          ),
+        },
         { status: 403 }
       );
     }
@@ -108,7 +164,13 @@ const idToken =
 
     if (!entitySnap.exists) {
       return NextResponse.json(
-        { error: 'Kontoen blev ikke fundet i Firestore.' },
+        {
+          error: msg(
+            lang,
+            'Kontoen blev ikke fundet i Firestore.',
+            'Account was not found in Firestore.'
+          ),
+        },
         { status: 404 }
       );
     }
@@ -120,8 +182,11 @@ const idToken =
     if (!stripeCustomerId) {
       return NextResponse.json(
         {
-          error:
+          error: msg(
+            lang,
             'Kontoen har ikke et Stripe Customer ID endnu. Opret et Stripe-betalingslink først.',
+            'This account does not have a Stripe Customer ID yet. Create a Stripe checkout link first.'
+          ),
         },
         { status: 400 }
       );
@@ -129,19 +194,33 @@ const idToken =
 
     const stripe = getStripe();
     const baseUrl = getAppBaseUrl(request);
+    const returnPath = access.isDtlStaff
+      ? 'super-admin'
+      : entityType === 'club'
+      ? 'club'
+      : 'dashboard';
 
     const portalSession = await stripe.billingPortal.sessions.create({
       customer: stripeCustomerId,
-      return_url: `${baseUrl}/${lang}/super-admin`,
+      return_url: `${baseUrl}/${lang}/${returnPath}`,
     });
 
     return NextResponse.json({
       url: portalSession.url,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Stripe portal error:', error);
+    const errorMessage = error instanceof Error ? error.message : '';
     return NextResponse.json(
-      { error: error?.message || 'Kunne ikke åbne Stripe Customer Portal.' },
+      {
+        error:
+          errorMessage ||
+          msg(
+            lang,
+            'Kunne ikke åbne Stripe Customer Portal.',
+            'Could not open Stripe Customer Portal.'
+          ),
+      },
       { status: 500 }
     );
   }

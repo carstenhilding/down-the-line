@@ -56,6 +56,7 @@ import { useUser } from '@/components/UserContext';
 import UserProfileView from '@/components/profile/UserProfileView';
 import DeleteConfirmModal from '@/components/super-admin/DeleteConfirmModal';
 import TeamRosterPanel, { getUserTeamIds } from '@/components/super-admin/TeamRosterPanel';
+import StripeReturnBanner from '@/components/billing/StripeReturnBanner';
 import {
   GLOBAL_SPACING,
   UI_CLASSES,
@@ -1113,6 +1114,16 @@ export default function ClubAdminClient({ lang }: ClubAdminClientProps) {
   return (
     <div className="h-full flex flex-col bg-[#F8FAFC] text-neutral-900 relative font-sans">
       {/* --- STICKY TOOLBAR --- */}
+      <StripeReturnBanner
+  lang={lang === 'en' ? 'en' : 'da'}
+  entityType="club"
+  entityId={activeClubId}
+  paymentStatus={club?.billing?.paymentStatus}
+  hasStripeCustomer={Boolean(club?.billing?.stripeCustomerId)}
+  canManageBilling={
+    user.role === UserRole.ClubOwner || user.role === UserRole.ClubAdmin
+  }
+/>
       <div
         className={`sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-neutral-200 flex flex-col lg:flex-row items-stretch lg:items-center justify-between shrink-0 shadow-sm isolate overflow-visible transition-all duration-300 ${GLOBAL_SPACING.toolbar}`}
       >

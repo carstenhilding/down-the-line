@@ -638,53 +638,63 @@ export default function UserProfileView({
       </div>
 
       {/* UNDERFANE-NAVIGATION */}
-      <div className="overflow-x-auto no-scrollbar">
-        <div className="inline-flex min-w-full sm:min-w-0 bg-neutral-100 rounded-lg p-1 gap-1 border border-neutral-200/80">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => handleSubTabChange('account')}
+          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'account'
+              ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+              : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
+          }`}
+        >
+          <UserIcon
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeTab === 'account' ? 'text-orange-500' : 'text-neutral-400'
+            }`}
+          />
+          <span>{tx(lang, 'Stamdata & Konto', 'Profile & Account')}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleSubTabChange('football')}
+          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'football'
+              ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+              : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
+          }`}
+        >
+          <Shield
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeTab === 'football' ? 'text-orange-500' : 'text-neutral-400'
+            }`}
+          />
+          <span>
+            {isPlayer
+              ? tx(lang, 'Spillerprofil & Hold', 'Player Profile & Teams')
+              : tx(lang, 'Fodboldprofil & Hold', 'Football Profile & Teams')}
+          </span>
+        </button>
+
+        {showBillingTab && (
           <button
             type="button"
-            onClick={() => handleSubTabChange('account')}
-            className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] 2xl:text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
-              activeTab === 'account'
-                ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
-                : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-200/50'
+            onClick={() => handleSubTabChange('billing')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'billing'
+                ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+                : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
             }`}
           >
-            <UserIcon className="w-3.5 h-3.5 shrink-0" />
-            <span>{tx(lang, 'Stamdata & Konto', 'Profile & Account')}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSubTabChange('football')}
-            className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] 2xl:text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
-              activeTab === 'football'
-                ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
-                : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-200/50'
-            }`}
-          >
-            <Shield className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {isPlayer
-                ? tx(lang, 'Spillerprofil & Hold', 'Player Profile & Teams')
-                : tx(lang, 'Fodboldprofil & Hold', 'Football Profile & Teams')}
-            </span>
-          </button>
-
-          {showBillingTab && (
-            <button
-              type="button"
-              onClick={() => handleSubTabChange('billing')}
-              className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] 2xl:text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
-                activeTab === 'billing'
-                  ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
-                  : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-200/50'
+            <CreditCard
+              className={`w-3.5 h-3.5 shrink-0 ${
+                activeTab === 'billing' ? 'text-orange-500' : 'text-neutral-400'
               }`}
-            >
-              <CreditCard className="w-3.5 h-3.5 shrink-0" />
-              <span>{tx(lang, 'Økonomi & Moduler', 'Billing & Modules')}</span>
-            </button>
-          )}
-        </div>
+            />
+            <span>{tx(lang, 'Økonomi & Moduler', 'Billing & Modules')}</span>
+          </button>
+        )}
       </div>
 
       {/* FANE 1 & 2: STAMDATA & FODBOLDPROFIL */}

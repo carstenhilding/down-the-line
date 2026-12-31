@@ -1,7 +1,7 @@
 // components/super-admin/StaffTab.tsx
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X,
   Lock,
@@ -21,6 +21,8 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  Shield,
+  History,
 } from 'lucide-react';
 import {
   UserRole,
@@ -55,6 +57,7 @@ import {
   uploadUserPhoto,
   getEffectiveDtlPermissions,
 } from './superAdminConfig';
+import SecurityAuditLogPanel from './SecurityAuditLogPanel';
 
 interface StaffTabProps {
   lang: string;
@@ -210,6 +213,15 @@ export default function StaffTab({
   const [sortKey, setSortKey] = useState<StaffSortKey>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [roleFilter, setRoleFilter] = useState<RoleFilterGroup>('all');
+  // Underfaner (DTL Stab / Sikkerhedslog)
+  const [activeSubTab, setActiveSubTab] = useState<'staff' | 'security_log'>('staff');
+  const [securityLogCount, setSecurityLogCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (isCreatePanelOpen) {
+      setActiveSubTab('staff');
+    }
+  }, [isCreatePanelOpen]);
 
   const passwordCheck = validateStrongPassword(staffPassword);
 
@@ -659,7 +671,68 @@ export default function StaffTab({
 
   return (
     <div className={GLOBAL_SPACING.stack}>
-      {/* OPRET DTL MEDARBEJDER */}
+      {/* UNDERFANER (DTL STAB / SIKKERHEDSLOG) */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('staff')}
+          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+            activeSubTab === 'staff'
+              ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+              : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
+          }`}
+        >
+          <Shield
+            className={`w-3.5 h-3.5 ${
+              activeSubTab === 'staff' ? 'text-orange-500' : 'text-neutral-400'
+            }`}
+          />
+          <span>{tx(lang, 'DTL Stab', 'DTL Staff')}</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[9px] font-black ${
+              activeSubTab === 'staff'
+                ? 'bg-orange-500 text-white'
+                : 'bg-neutral-100 text-neutral-500'
+            }`}
+          >
+            {dtlStaffMembers.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('security_log')}
+          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+            activeSubTab === 'security_log'
+              ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+              : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
+          }`}
+        >
+          <History
+            className={`w-3.5 h-3.5 ${
+              activeSubTab === 'security_log' ? 'text-orange-500' : 'text-neutral-400'
+            }`}
+          />
+          <span>{tx(lang, 'Sikkerhedslog', 'Security Log')}</span>
+          {securityLogCount !== null && (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-black ${
+                activeSubTab === 'security_log'
+                  ? 'bg-orange-500 text-white'
+                  : 'bg-neutral-100 text-neutral-500'
+              }`}
+            >
+              {securityLogCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {activeSubTab === 'security_log' ? (
+        <SecurityAuditLogPanel lang={lang} onCountLoaded={setSecurityLogCount} />
+      ) : (
+        <>
+          {/* OPRET DTL MEDARBEJDER */}
       {isCreatePanelOpen && (
         <div className="bg-white rounded-lg border border-neutral-200 overflow-hidden">
           <div
@@ -1420,6 +1493,8 @@ export default function StaffTab({
           </table>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

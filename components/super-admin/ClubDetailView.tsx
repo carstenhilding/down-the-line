@@ -412,39 +412,41 @@ export default function ClubDetailView({
       </div>
 
       {/* UNDERFANE-NAVIGATION */}
-      <div className="overflow-x-auto no-scrollbar">
-        <div className="inline-flex min-w-full sm:min-w-0 bg-neutral-100 rounded-lg p-1 gap-1 border border-neutral-200/80">
-          {subTabs.map((tab) => {
-            const Icon = tab.icon;
-            const isActive = activeSubTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveSubTab(tab.id)}
-                className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-[10px] 2xl:text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
-                  isActive
-                    ? 'bg-white text-orange-600 shadow-sm ring-1 ring-neutral-200'
-                    : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-200/50'
+      <div className="flex flex-wrap items-center gap-2">
+        {subTabs.map((tab) => {
+          const Icon = tab.icon;
+          const isActive = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveSubTab(tab.id)}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[10px] 2xl:text-xs font-black uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer ${
+                isActive
+                  ? 'bg-white border-neutral-900 text-neutral-900 shadow-sm'
+                  : 'bg-white/70 border-neutral-200 text-neutral-500 hover:border-neutral-400 hover:text-neutral-900'
+              }`}
+            >
+              <Icon
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isActive ? 'text-orange-500' : 'text-neutral-400'
                 }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{tab.label}</span>
-                {typeof tab.count === 'number' && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded text-[9px] font-black ${
-                      isActive
-                        ? 'bg-orange-500 text-white'
-                        : 'bg-neutral-200/80 text-neutral-600'
-                    }`}
-                  >
-                    {tab.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+              />
+              <span>{tab.label}</span>
+              {typeof tab.count === 'number' && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-black ${
+                    isActive
+                      ? 'bg-orange-500 text-white'
+                      : 'bg-neutral-100 text-neutral-500'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* AKTIV UNDERFANE */}
